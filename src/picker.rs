@@ -17,25 +17,26 @@ pub struct Picker {
     pub filter: String,
     pub cursor: usize,
     pub selected: BTreeSet<String>,
+    /// Recipients are already set: a bare Enter (no filter, no movement, no
+    /// selection) keeps them instead of replacing them with the top key.
+    keep_current: bool,
+    touched: bool,
 }
 
 impl Picker {
-    /// `keys` is the full keyring; only listable keys are shown.
-    pub fn new(keys: &[Key], preselected: &[String]) -> Self {
+    /// `keys` is the full keyring; only listable keys are shown. Nothing is
+    /// preselected: Enter takes the highlighted key unless Space was used.
+    /// `keep_current`: recipients are already set, so a bare Enter keeps them.
+    pub fn new(keys: &[Key], keep_current: bool) -> Self {
         let keys: Vec<Key> = keys.iter().filter(|k| k.listable()).cloned().collect();
-        let selected = preselected
-            .iter()
-            .filter(|f| keys.iter().any(|k| &k.fpr == *f && k.usable()))
-            .cloned()
-            .collect();
-        let mut p = Self {
+        Self {
             keys,
             filter: String::new(),
             cursor: 0,
-            selected,
-        };
-        p.clamp();
-        p
+            selected: BTreeSet::new(),
+            keep_current,
+            touched: false,
+        }
     }
 
     /// Indices into `keys` that match the filter.
@@ -51,15 +52,18 @@ impl Picker {
     }
 
     pub fn up(&mut self) {
+        self.touched = true;
         self.cursor = self.cursor.saturating_sub(1);
     }
 
     pub fn down(&mut self) {
+        self.touched = true;
         self.cursor += 1;
         self.clamp();
     }
 
     pub fn type_char(&mut self, c: char) {
+        self.touched = true;
         self.filter.push(c);
         self.cursor = 0;
         self.clamp();
@@ -86,7 +90,12 @@ impl Picker {
     }
 
     /// Enter: confirm the selection, or the highlighted key if none selected.
+    /// A bare Enter with recipients already set keeps them (`Cancel`).
     pub fn confirm(&self) -> PickerResult {
+        if self.selected.is_empty() && self.keep_current && !self.touched && self.filter.is_empty()
+        {
+            return PickerResult::Cancel;
+        }
         if self.selected.is_empty() {
             return match self.current() {
                 Some(k) if k.usable() => PickerResult::Confirm(vec![k.clone()]),
@@ -133,13 +142,13 @@ mod tests {
 
     #[test]
     fn hides_unlistable_keys() {
-        let p = Picker::new(&keys(), &[]);
+        let p = Picker::new(&keys(), false);
         assert_eq!(p.keys.len(), 3);
     }
 
     #[test]
     fn filter_and_confirm_current() {
-        let mut p = Picker::new(&keys(), &[]);
+        let mut p = Picker::new(&keys(), false);
         for c in "bob".chars() {
             p.type_char(c);
         }
@@ -152,7 +161,7 @@ mod tests {
 
     #[test]
     fn multi_select_skips_expired() {
-        let mut p = Picker::new(&keys(), &[]);
+        let mut p = Picker::new(&keys(), false);
         p.toggle(); // alice
         p.down();
         p.toggle(); // bob
@@ -170,8 +179,25 @@ mod tests {
     }
 
     #[test]
+    fn bare_enter_keeps_existing_recipients() {
+        let p = Picker::new(&keys(), true);
+        assert_eq!(p.confirm(), PickerResult::Cancel);
+
+        let mut p = Picker::new(&keys(), true);
+        p.down(); // an explicit choice replaces them
+        match p.confirm() {
+            PickerResult::Confirm(k) => assert_eq!(k[0].fpr, "BBBB2222"),
+            other => panic!("{other:?}"),
+        }
+
+        // first use (no recipients yet): bare Enter takes the top key
+        let p = Picker::new(&keys(), false);
+        assert!(matches!(p.confirm(), PickerResult::Confirm(_)));
+    }
+
+    #[test]
     fn expired_cannot_be_confirmed_alone() {
-        let mut p = Picker::new(&keys(), &[]);
+        let mut p = Picker::new(&keys(), false);
         p.type_char('c');
         p.type_char('a');
         p.type_char('r');
@@ -179,8 +205,17 @@ mod tests {
     }
 
     #[test]
-    fn preselection_is_kept() {
-        let p = Picker::new(&keys(), &["BBBB2222".into(), "CCCC3333".into()]);
-        assert_eq!(p.selected.len(), 1);
+    fn enter_takes_highlighted_key_after_filtering() {
+        let mut p = Picker::new(&keys(), false);
+        for c in "bob".chars() {
+            p.type_char(c);
+        }
+        match p.confirm() {
+            PickerResult::Confirm(k) => {
+                let f: Vec<_> = k.iter().map(|k| k.fpr.as_str()).collect();
+                assert_eq!(f, ["BBBB2222"]);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

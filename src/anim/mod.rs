@@ -139,6 +139,13 @@ impl Anim {
         self.skip_requested = false;
     }
 
+    /// Abandon the current run: back to Idle, and results still in flight for
+    /// the old run number will be ignored.
+    pub fn cancel(&mut self) {
+        self.run += 1;
+        self.reset();
+    }
+
     pub fn on_tick(&mut self) {
         self.tick += 1;
         self.advance();
@@ -268,6 +275,18 @@ mod tests {
         assert!(matches!(a.phase, Phase::Revealing { .. }));
         a.skip();
         assert_eq!(a.phase, Phase::Done);
+    }
+
+    #[test]
+    fn cancel_bumps_run_and_ignores_late_results() {
+        let mut a = anim();
+        a.start(Kind::Decrypt);
+        let run = a.run;
+        a.cancel();
+        assert_eq!(a.phase, Phase::Idle);
+        assert_ne!(a.run, run);
+        a.succeed(10); // late result for the cancelled run
+        assert_eq!(a.phase, Phase::Idle);
     }
 
     #[test]

@@ -342,17 +342,21 @@ impl App {
             Overlay::Passphrase(_) => return self.on_pass_key(k),
             Overlay::None => {}
         }
-        // Any key during the animation skips to the end.
+        // Ctrl+K always clears, even mid-animation. A running gpg job is not
+        // killed; its result is discarded (run number bumped) and zeroized.
+        if ctrl && k.code == KeyCode::Char('k') {
+            self.clear_all();
+            return;
+        }
+        // Any other key during the animation skips to the end.
         if self.anim.is_busy() {
             self.anim.skip();
             self.after_anim_change();
             return;
         }
         if ctrl {
-            match k.code {
-                KeyCode::Char('s') => self.run(),
-                KeyCode::Char('k') => self.clear_all(),
-                _ => {}
+            if k.code == KeyCode::Char('s') {
+                self.run();
             }
             return;
         }
@@ -447,7 +451,9 @@ impl App {
     fn clear_all(&mut self) {
         self.editor.clear();
         self.output = Output::empty();
-        self.anim.reset();
+        self.anim.cancel();
+        self.job_kind = None;
+        self.waiting_pinentry = false;
         self.source.clear();
         self.mode_override = false;
         self.mode = Mode::Encrypt;
@@ -514,8 +520,7 @@ impl App {
 
     fn open_picker(&mut self, run_after: bool) {
         self.reload_keys();
-        let pre: Vec<String> = self.recipients.iter().map(|r| r.spec.clone()).collect();
-        let picker = Picker::new(&self.keys, &pre);
+        let picker = Picker::new(&self.keys, !self.recipients.is_empty());
         if picker.keys.is_empty() {
             self.flash(
                 "no encryption keys in keyring — import one via `!`",
@@ -858,6 +863,29 @@ mod tests {
         assert!(a.editor.is_empty());
         assert_eq!(a.mode, Mode::Encrypt);
         assert!(!a.mode_override);
+    }
+
+    #[test]
+    fn ctrl_k_clears_even_mid_animation() {
+        let mut a = app();
+        type_str(&mut a, "secret");
+        a.anim.start(Kind::Encrypt);
+        let run = a.anim.run;
+        a.handle_event(ctrl('k'));
+        assert!(a.editor.is_empty());
+        assert_eq!(a.anim.phase, Phase::Idle);
+        assert_ne!(a.anim.run, run, "late gpg results must be ignored");
+    }
+
+    #[test]
+    fn other_keys_mid_animation_only_skip() {
+        let mut a = app();
+        type_str(&mut a, "x");
+        a.anim.start(Kind::Encrypt);
+        a.anim.succeed(1);
+        a.handle_event(key(KeyCode::Char('y')));
+        assert_eq!(&*a.editor.text(), "x");
+        assert_eq!(a.anim.phase, Phase::Done);
     }
 
     #[test]

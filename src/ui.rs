@@ -316,7 +316,7 @@ fn draw_output(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
 }
 
 fn meter(progress: f64) -> String {
-    let filled = (progress * 4.0).round() as usize;
+    let filled = (progress * 4.0).floor() as usize;
     (0..4).map(|i| if i < filled { '▮' } else { '▯' }).collect()
 }
 
@@ -494,9 +494,18 @@ fn draw_picker(f: &mut Frame, app: &App, theme: &Theme) {
     } else {
         f.render_widget(Paragraph::new(lines), list);
     }
+    let current = match app.recipients.as_slice() {
+        [] => String::new(),
+        [one] => format!("now: {} · Enter keeps it · ", short_uid(&one.label)),
+        [first, rest @ ..] => format!(
+            "now: {} (+{}) · Enter keeps them · ",
+            short_uid(&first.label),
+            rest.len()
+        ),
+    };
     f.render_widget(
         Paragraph::new(Line::styled(
-            "type to filter · ↑↓ move · Space select · Enter confirm · Esc cancel",
+            format!("{current}type to filter · ↑↓ move · Space multi-select · Enter confirm · Esc cancel"),
             theme.dim,
         )),
         hint,
@@ -533,4 +542,17 @@ fn draw_passphrase(f: &mut Frame, app: &App, theme: &Theme) {
         theme.dim,
     ));
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::meter;
+
+    #[test]
+    fn meter_is_full_only_when_finished() {
+        assert_eq!(meter(0.0), "▯▯▯▯");
+        assert_eq!(meter(0.45), "▮▯▯▯");
+        assert_eq!(meter(0.99), "▮▮▮▯");
+        assert_eq!(meter(1.0), "▮▮▮▮");
+    }
 }

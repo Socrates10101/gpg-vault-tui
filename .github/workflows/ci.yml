@@ -27,3 +27,33 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+
+  e2e:
+    name: e2e (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install GnuPG and tmux
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            brew install gnupg tmux
+          else
+            sudo apt-get update -q && sudo apt-get install -yq tmux
+          fi
+      - run: cargo build --release --locked
+      - name: Drive the TUI end to end
+        env:
+          LANG: en_US.UTF-8
+          LC_ALL: en_US.UTF-8
+        run: scripts/smoke.sh target/release/gpg-vault-tui "$RUNNER_TEMP/smoke"
+      - name: Upload screen captures
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-screens-${{ matrix.os }}
+          path: ${{ runner.temp }}/smoke

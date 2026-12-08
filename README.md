@@ -74,12 +74,12 @@ The editor is modal, like vim. You start in **INSERT** mode, where keys type tex
 | `Enter` | NORMAL | run (newline in INSERT) |
 | `Esc` / `i` | | INSERT → NORMAL / NORMAL → INSERT |
 | `Tab` | NORMAL | switch ENCRYPT ↔ DECRYPT (overrides auto-detect) |
-| `k` | NORMAL | pick recipients (type to filter, `Space` multi-select, `Enter` confirm) |
+| `k` | NORMAL | pick recipients (type to filter, `Space` multi-select, `Enter` confirm; a bare `Enter` keeps the current ones) |
 | `s` | NORMAL | toggle signing |
 | `y` | NORMAL | copy OUTPUT |
 | `o` | NORMAL | move OUTPUT into INPUT (encrypt → decrypt round trip) |
 | `↑↓ PgUp PgDn` | NORMAL | scroll OUTPUT |
-| `Ctrl+K` | any | clear everything |
+| `Ctrl+K` | any | clear everything (works mid-animation; a running gpg finishes but its result is discarded) |
 | `!` | NORMAL | drop to `$SHELL` for key management (`gpg --import`, `--edit-key`, …) |
 | `?` | NORMAL | help |
 | `q` / `Ctrl+C` | NORMAL / any | quit |
@@ -115,7 +115,7 @@ What it does:
 - **No disk.** Data goes to gpg over stdin and comes back over stdout. No temp files, no
   history, no logs. Passphrases (loopback mode) travel over an anonymous pipe.
 - **Zeroization (best effort).** The input buffer, the plaintext output, passphrases and
-  the gpg I/O buffers are wiped with [`zeroize`] when cleared, grown or dropped.
+  the buffers that carry data to and from gpg (stdin/stdout) are wiped with [`zeroize`] when cleared, grown or dropped.
   Rust cannot reach the copies made for rendering inside the TUI library, or the
   terminal emulator's own memory.
 - **Alternate screen.** Nothing stays in your terminal scrollback after quitting.
@@ -141,6 +141,7 @@ What it does not do:
 ```sh
 cargo test          # unit tests + integration tests against a real gpg in temp keyrings
 cargo clippy --all-targets
+scripts/smoke.sh    # end-to-end: drives the real TUI in tmux (needs tmux), after cargo build --release
 ```
 
 The integration tests generate throwaway ed25519/cv25519 keys in a temporary
