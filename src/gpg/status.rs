@@ -70,7 +70,7 @@ impl Failure {
             Failure::Expired => "expired key".into(),
             Failure::Corrupt => "corrupt — not a valid OpenPGP message".into(),
             Failure::UntrustedRecipient(r) => {
-                format!("untrusted recipient {r} — certify or set trust via `!` gpg --edit-key")
+                format!("untrusted recipient {r} — certify or set trust: :sh, then gpg --edit-key")
             }
             Failure::UnknownRecipient(r) => format!("unknown recipient {r} — not in keyring"),
             Failure::RevokedRecipient(r) => format!("revoked recipient key {r}"),

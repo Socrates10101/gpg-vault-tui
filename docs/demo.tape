@@ -32,7 +32,16 @@ Enter
 Type "meet at 7pm - bring the drive."
 Sleep 700ms
 Escape
+Sleep 500ms
+# vim: change the last word ("drive" -> "USB"), then Space s = sign
+Type@150ms "bcw"
 Sleep 300ms
+Type "USB"
+Sleep 300ms
+Escape
+Sleep 600ms
+Space
+Sleep 500ms
 Type "s"
 Sleep 600ms
 Enter
@@ -44,10 +53,14 @@ Enter
 Sleep 4.5s
 
 # --- round trip: OUTPUT → INPUT, then decrypt ---------------------------------
+Space
+Sleep 400ms
 Type "o"
 Sleep 1.5s
 Enter
 Sleep 5s
 
-Type "q"
+Type ":q"
+Sleep 400ms
+Enter
 Sleep 500ms

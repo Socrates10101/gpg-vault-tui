@@ -117,6 +117,60 @@ impl Editor {
         complete
     }
 
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn set_cursor(&mut self, idx: usize) {
+        self.cursor = idx.min(self.buf.len());
+    }
+
+    /// Remove `[start, end)`, put the cursor at `start`, return the removed text.
+    pub fn delete_range(&mut self, start: usize, end: usize) -> SecretChars {
+        let end = end.min(self.buf.len());
+        let start = start.min(end);
+        let out = self.buf.remove_range(start, end);
+        self.bytes -= out.byte_len();
+        self.cursor = start;
+        out
+    }
+
+    /// Insert `chars` at `idx` (already normalized). Leaves the cursor after
+    /// them. Returns false, inserting nothing, if the size cap would be hit.
+    pub fn insert_at(&mut self, idx: usize, chars: &[char]) -> bool {
+        let add: usize = chars.iter().map(|c| c.len_utf8()).sum();
+        if self.bytes + add > MAX_INPUT_BYTES {
+            return false;
+        }
+        let idx = idx.min(self.buf.len());
+        self.buf.insert_slice(idx, chars);
+        self.bytes += add;
+        self.cursor = idx + chars.len();
+        true
+    }
+
+    /// Overwrite the char at `idx` (same line; `c` must not be a newline).
+    pub fn replace_char(&mut self, idx: usize, c: char) -> bool {
+        let old = self.buf.as_slice()[idx];
+        if self.bytes - old.len_utf8() + c.len_utf8() > MAX_INPUT_BYTES {
+            return false;
+        }
+        self.bytes = self.bytes - old.len_utf8() + c.len_utf8();
+        self.buf.set(idx, c);
+        true
+    }
+
+    /// A copy of the buffer and cursor, for undo.
+    pub fn snapshot(&self) -> (SecretChars, usize) {
+        (self.buf.clone(), self.cursor)
+    }
+
+    pub fn restore(&mut self, text: SecretChars, cursor: usize) {
+        self.bytes = text.byte_len();
+        self.buf = text;
+        self.cursor = cursor.min(self.buf.len());
+    }
+
     pub fn backspace(&mut self) {
         if self.cursor > 0 {
             self.cursor -= 1;
@@ -144,7 +198,7 @@ impl Editor {
         self.cursor = (self.cursor + 1).min(self.buf.len());
     }
 
-    fn line_start(&self, idx: usize) -> usize {
+    pub fn line_start(&self, idx: usize) -> usize {
         let b = self.buf.as_slice();
         b[..idx]
             .iter()
@@ -152,7 +206,7 @@ impl Editor {
             .map_or(0, |p| p + 1)
     }
 
-    fn line_end(&self, idx: usize) -> usize {
+    pub fn line_end(&self, idx: usize) -> usize {
         let b = self.buf.as_slice();
         b[idx..]
             .iter()
@@ -168,7 +222,7 @@ impl Editor {
         self.cursor = self.line_end(self.cursor);
     }
 
-    fn col_width(&self, start: usize, idx: usize) -> usize {
+    pub fn col_width(&self, start: usize, idx: usize) -> usize {
         self.buf.as_slice()[start..idx]
             .iter()
             .map(|&c| char_width(c))
@@ -176,7 +230,7 @@ impl Editor {
     }
 
     /// Move to the char in `[start, end)` closest to display column `col`.
-    fn seek_col(&self, start: usize, end: usize, col: usize) -> usize {
+    pub fn seek_col(&self, start: usize, end: usize, col: usize) -> usize {
         let mut w = 0;
         for i in start..end {
             let cw = char_width(self.buf.as_slice()[i]);

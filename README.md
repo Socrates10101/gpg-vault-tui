@@ -66,28 +66,41 @@ gpg-vault-tui --seed 42 --speed 0.5 # reproducible, slow-motion take for a recor
 gpg-vault-tui --pinentry loopback   # ask for passphrases inside the TUI
 ```
 
-The editor is modal, like vim. You start in **INSERT** mode, where keys type text. Press
-`Esc` for **NORMAL** mode, where single keys are commands.
+INPUT is edited like vim. You start in **INSERT** mode (bar cursor), where keys type text.
+`Esc` switches to **NORMAL** mode (block cursor) with the usual vim keys:
 
-| Key | Mode | Action |
+| Keys | Does |
+|---|---|
+| `h j k l` `w b e` `W B E` `0 ^ $` `gg G` | move (with counts: `3w`, `5j`, `10G`) |
+| `d` `c` `y` + motion, `dd` `cc` `yy` | delete / change / yank |
+| `x X s S D C Y`, `p P`, `r`, `J` | the usual short forms, put, replace, join |
+| `i a I A o O` | back to INSERT |
+| `u` / `Ctrl+R` | undo / redo |
+| `v` / `V` | visual / visual line, then `d c y` |
+
+Word motions split Japanese at hiragana / katakana / kanji boundaries. The yank register is
+**app-internal**: yanking never touches the OS clipboard. The register and undo history are
+zeroized and wiped by `Ctrl+K` and on exit.
+
+App actions sit where vim has nothing: `Space` + a key (the status bar lists them after
+`Space`), or a `:` command.
+
+| Key | Command | Action |
 |---|---|---|
-| `Ctrl+S` | any | run (encrypt / decrypt) |
-| `Enter` | NORMAL | run (newline in INSERT) |
-| `Esc` / `i` | | INSERT → NORMAL / NORMAL → INSERT |
-| `Tab` | NORMAL | switch ENCRYPT ↔ DECRYPT (overrides auto-detect) |
-| `k` | NORMAL | pick recipients (type to filter, `Space` multi-select, `Enter` confirm; a bare `Enter` keeps the current ones) |
-| `s` | NORMAL | toggle signing |
-| `y` | NORMAL | copy OUTPUT |
-| `o` | NORMAL | move OUTPUT into INPUT (encrypt → decrypt round trip) |
-| `↑↓ PgUp PgDn` | NORMAL | scroll OUTPUT |
-| `Ctrl+K` | any | clear everything (works mid-animation; a running gpg finishes but its result is discarded) |
-| `!` | NORMAL | drop to `$SHELL` for key management (`gpg --import`, `--edit-key`, …) |
-| `?` | NORMAL | help |
-| `:w` | NORMAL | copy OUTPUT (same as `y`; nothing is ever written to disk) |
-| `:q` `:q!` / `:wq` `:x` | NORMAL | quit / copy OUTPUT, then quit |
-| `ZZ` / `ZQ` | NORMAL | same as `:x` / `:q!` |
-| `q` / `Ctrl+C` | NORMAL / any | quit |
-| any key | during animation | skip to the end |
+| `Ctrl+S` (any mode) / `Enter` | `:run` | run (encrypt / decrypt) |
+| `Space k` | `:recipients` | pick recipients (type to filter, `Space` multi-select, `Enter` confirm; a bare `Enter` keeps the current ones) |
+| `Space s` | `:sign` | toggle signing |
+| `Space y` | `:w`, `:copy` | copy OUTPUT to the clipboard (nothing is ever written to disk) |
+| `Space o` | `:reuse` | move OUTPUT into INPUT (encrypt → decrypt round trip; `u` undoes it) |
+| `Tab` / `Space m` | `:mode` | switch ENCRYPT ↔ DECRYPT (overrides auto-detect) |
+| `PgUp PgDn` / `Space j` `Space K` | | scroll OUTPUT |
+| `Space ?` / `F1` | `:help` | help |
+| | `:sh` | drop to `$SHELL` for key management (`gpg --import`, `--edit-key`, …) |
+| `ZQ` | `:q` `:q!` | quit |
+| `ZZ` | `:wq` `:x` | copy OUTPUT, then quit |
+| `Ctrl+K` (any mode) | | clear everything (works mid-animation; a running gpg finishes but its result is discarded) |
+| `Ctrl+C` (any mode) | | quit |
+| any key, during the animation | | skip to the end |
 
 `:wq` refuses to run on **plaintext** while `clipboard.clear_after_sec` is on. Copied
 plaintext is wiped from the clipboard when the app exits, so `:wq` would erase it right
@@ -138,7 +151,7 @@ What it does not do:
 
 - **Swap.** Memory is not `mlock`ed. Use encrypted swap or disable swap if that matters
   to you.
-- **Not a replacement for gpg.** Key management stays in gpg itself (`!`).
+- **Not a replacement for gpg.** Key management stays in gpg itself (`:sh`).
 - **Trust.** It won't override gpg's trust model. Encrypting to an uncertified key fails
   with *untrusted recipient*. Certify the key with `gpg --lsign-key` if you trust it.
 

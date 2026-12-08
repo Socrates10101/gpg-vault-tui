@@ -25,6 +25,7 @@ pub struct Theme {
     pub err: Style,
     pub warn: Style,
     pub badge: Style,
+    pub selection: Style,
 }
 
 impl Theme {
@@ -43,6 +44,7 @@ impl Theme {
                 err: bold.add_modifier(Modifier::REVERSED),
                 warn: bold,
                 badge: Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD),
+                selection: Style::new().add_modifier(Modifier::REVERSED),
             };
         }
         let (r, g, b) = parse_hex_color(accent_hex).unwrap_or((0x6d, 0x4a, 0xff));
@@ -61,6 +63,7 @@ impl Theme {
                 .bg(accent)
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
+            selection: Style::new().add_modifier(Modifier::REVERSED),
         }
     }
 
@@ -124,11 +127,8 @@ fn pane<'a>(title: &'a str, theme: &Theme, focused: bool) -> Block<'a> {
 }
 
 fn draw_input(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
-    let focused = app.input_mode == InputMode::Insert && matches!(app.overlay, Overlay::None);
-    let mode_tag = match app.input_mode {
-        InputMode::Insert => "[INSERT]",
-        InputMode::Normal => "[NORMAL]",
-    };
+    let focused = matches!(app.overlay, Overlay::None);
+    let mode_tag = format!("[{}]", app.input_mode().label());
     let arrow = format!(" ⏎ {} ", app.mode.label().to_lowercase());
     let block = pane("INPUT", theme, focused)
         .title_top(Line::styled(format!(" {mode_tag} "), theme.dim).right_aligned())
@@ -143,7 +143,7 @@ fn draw_input(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
     }
     if app.editor.is_empty() {
         let hint = Paragraph::new(Line::styled(
-            "type or paste text · paste a PGP block to decrypt · Esc then ? for help",
+            "type or paste text · paste a PGP block to decrypt · Esc then Space ? for help",
             theme.dim,
         ))
         .wrap(Wrap { trim: false });
@@ -158,16 +158,39 @@ fn draw_input(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
     }
     app.input_scroll = app.input_scroll.min(rows.len().saturating_sub(1));
     let chars = app.editor.chars();
+    let sel = app.vim.selection(&app.editor);
+    let linewise = app.input_mode() == InputMode::VisualLine;
     let lines: Vec<Line> = rows
         .iter()
         .skip(app.input_scroll)
         .take(height)
-        .map(|r| Line::from(chars[r.start..r.end].iter().collect::<String>()))
+        .map(|r| {
+            let plain = || Line::from(chars[r.start..r.end].iter().collect::<String>());
+            let Some((s, e)) = sel else { return plain() };
+            // `e` is exclusive. An empty row shows one selected cell when the
+            // selection covers its line break (or the line, in V-LINE).
+            let empty_hit =
+                r.start == r.end && s <= r.start && (e > r.end || (linewise && r.start <= e));
+            let (a, b) = (s.clamp(r.start, r.end), e.clamp(r.start, r.end));
+            if a == b && !empty_hit {
+                return plain();
+            }
+            let text = |x: usize, y: usize| chars[x..y].iter().collect::<String>();
+            let mut spans = vec![
+                Span::raw(text(r.start, a)),
+                Span::styled(text(a, b), theme.selection),
+                Span::raw(text(b, r.end)),
+            ];
+            if empty_hit {
+                spans.push(Span::styled(" ", theme.selection));
+            }
+            Line::from(spans)
+        })
         .collect();
     if !app.editor.is_empty() {
         f.render_widget(Paragraph::new(lines), inner);
     }
-    if focused && !app.anim.is_busy() {
+    if focused && !app.anim.is_busy() && app.cmdline.is_none() {
         let x = inner.x + (ccol.min(width.saturating_sub(1))) as u16;
         let y = inner.y + (crow - app.input_scroll) as u16;
         f.set_cursor_position(Position::new(x, y));
@@ -194,7 +217,7 @@ fn sig_title(sig: &SigStatus, theme: &Theme) -> Option<Line<'static>> {
 }
 
 fn draw_output(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
-    let mut block = pane("OUTPUT", theme, app.input_mode == InputMode::Normal);
+    let mut block = pane("OUTPUT", theme, false);
     if app.anim.phase == Phase::Done {
         if let Some(t) = sig_title(&app.output.sig, theme) {
             block = block.title_top(t);
@@ -271,13 +294,16 @@ fn draw_output(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
     let fl = match anim.phase {
         Phase::Idle => {
             let hint = vec![
-                Line::styled("Ctrl+S  run          Esc  command mode", theme.dim),
                 Line::styled(
-                    "k  pick recipients   s  toggle signing   y  copy   o  output→input",
+                    "Ctrl+S  run    Esc  NORMAL (vim keys)    Enter  run (NORMAL)",
                     theme.dim,
                 ),
                 Line::styled(
-                    "Tab  switch ENCRYPT/DECRYPT   !  shell   ?  help   q  quit",
+                    "Space k  recipients   Space s  sign   Space y  copy   Space o  output→input",
+                    theme.dim,
+                ),
+                Line::styled(
+                    "Tab  ENCRYPT/DECRYPT   :sh  shell   Space ?  help   :q  quit",
                     theme.dim,
                 ),
             ];
@@ -342,7 +368,7 @@ fn draw_status(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     )];
     if app.mode == Mode::Encrypt {
         let who = match app.recipients.as_slice() {
-            [] => "(no recipient — k)".to_string(),
+            [] => "(no recipient — Space k)".to_string(),
             [one] => short_uid(&one.label).to_string(),
             [first, rest @ ..] => format!("{} (+{})", short_uid(&first.label), rest.len()),
         };
@@ -367,12 +393,25 @@ fn draw_status(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         spans.push(Span::styled(format!(" {} ", fl.text), style));
     }
     let left = Line::from(spans);
+    let showcmd = app.vim.showcmd();
+    let hint = if app.pending_leader {
+        " k:keys s:sign y:copy o:reuse m:mode ?:help ".to_string()
+    } else if !showcmd.is_empty() {
+        format!(" {showcmd} ")
+    } else {
+        match app.input_mode() {
+            InputMode::Insert => " Esc:normal  Ctrl+S:run ".to_string(),
+            InputMode::Normal => " Enter:run  Space:menu  :q  Space ?:help ".to_string(),
+            InputMode::Visual | InputMode::VisualLine => " d/c/y  Esc ".to_string(),
+        }
+    };
     let right = Line::styled(
-        match app.input_mode {
-            InputMode::Insert => " Esc:commands  Ctrl+S:run ",
-            InputMode::Normal => " i:insert  :q quit  ?:help ",
+        hint,
+        if app.pending_leader {
+            theme.accent
+        } else {
+            theme.dim
         },
-        theme.dim,
     )
     .right_aligned();
     f.render_widget(Paragraph::new(right), area);
@@ -396,31 +435,36 @@ fn modal(f: &mut Frame, theme: &Theme, title: &str, w: u16, h: u16) -> Rect {
 
 const HELP: &[(&str, &str)] = &[
     ("Ctrl+S", "run (any mode)"),
-    ("Esc", "INSERT → NORMAL"),
-    ("i / a", "NORMAL → INSERT"),
-    ("Enter", "run (NORMAL) / newline (INSERT)"),
-    ("Tab", "switch ENCRYPT / DECRYPT"),
-    ("k", "pick recipients"),
-    ("s", "toggle signing"),
-    ("y", "copy OUTPUT"),
-    ("o", "move OUTPUT to INPUT"),
-    ("↑↓ PgUp PgDn", "scroll OUTPUT"),
+    ("Enter", "run (NORMAL)"),
+    ("i a I A o O", "insert (Esc back to NORMAL)"),
+    ("h j k l w b e 0 ^ $", "move (counts: 3w, 5j, 10G)"),
+    ("gg G", "first / last line"),
+    ("d c y + move", "delete / change / yank (dd cc yy)"),
+    ("x X s S D C Y", "short forms"),
+    ("p P", "put (app-internal register)"),
+    ("r J", "replace char / join lines"),
+    ("u Ctrl+R", "undo / redo"),
+    ("v V", "visual / visual line"),
+    ("Space k", "pick recipients"),
+    ("Space s", "toggle signing"),
+    ("Space y", "copy OUTPUT to clipboard"),
+    ("Space o", "move OUTPUT to INPUT"),
+    ("Tab / Space m", "switch ENCRYPT / DECRYPT"),
+    ("PgUp PgDn", "scroll OUTPUT"),
     ("Ctrl+K", "clear everything"),
-    ("!", "shell (gpg key management)"),
-    (":w", "copy OUTPUT (like y)"),
-    (":q  :wq  :x", "quit / copy + quit"),
-    ("ZZ / ZQ", "copy + quit / quit"),
-    ("q / Ctrl+C", "quit"),
+    (":w  :q  :wq  ZZ", "copy / quit / copy + quit"),
+    (":sh", "shell (gpg key management)"),
+    ("Ctrl+C", "quit"),
     ("any key", "skip animation"),
 ];
 
 fn draw_help(f: &mut Frame, theme: &Theme) {
-    let inner = modal(f, theme, "keys", 56, HELP.len() as u16 + 4);
+    let inner = modal(f, theme, "keys", 62, HELP.len() as u16 + 4);
     let mut lines: Vec<Line> = HELP
         .iter()
         .map(|(k, d)| {
             Line::from(vec![
-                Span::styled(format!("{k:>14}  "), theme.accent),
+                Span::styled(format!("{k:>20}  "), theme.accent),
                 Span::raw(*d),
             ])
         })

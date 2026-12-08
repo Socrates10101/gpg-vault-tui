@@ -79,6 +79,26 @@ impl SecretChars {
         self.buf.zeroize();
     }
 
+    /// Remove `[start, end)` and return it. The vacated tail is zeroed.
+    pub fn remove_range(&mut self, start: usize, end: usize) -> SecretChars {
+        let mut out = SecretChars::new();
+        out.extend_from_slice(&self.buf[start..end]);
+        let len = self.buf.len() - (end - start);
+        self.buf.copy_within(end.., start);
+        self.buf[len..].fill('\0');
+        self.buf.truncate(len);
+        out
+    }
+
+    pub fn extend_from_slice(&mut self, chars: &[char]) {
+        self.reserve(chars.len());
+        self.buf.extend_from_slice(chars);
+    }
+
+    pub fn set(&mut self, idx: usize, c: char) {
+        self.buf[idx] = c;
+    }
+
     /// Render the buffer into a zeroizing UTF-8 string.
     pub fn to_string(&self) -> zeroize::Zeroizing<String> {
         let bytes: usize = self.buf.iter().map(|c| c.len_utf8()).sum();
@@ -89,6 +109,14 @@ impl SecretChars {
 
     pub fn byte_len(&self) -> usize {
         self.buf.iter().map(|c| c.len_utf8()).sum()
+    }
+}
+
+impl Clone for SecretChars {
+    fn clone(&self) -> Self {
+        let mut out = SecretChars::new();
+        out.extend_from_slice(&self.buf);
+        out
     }
 }
 
