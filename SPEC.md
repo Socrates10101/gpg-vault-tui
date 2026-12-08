@@ -222,10 +222,14 @@ CLI 引数のほうが優先される。指定できる引数は `--config <path
 ## 5. クリップボード
 
 - 次の順に探し、最初に見つかったもので `stdin` からコピーする。
-  1. `wl-copy`（`WAYLAND_DISPLAY` があるとき）
+  1. `wl-copy --type text/plain;charset=utf-8`（`WAYLAND_DISPLAY` があるとき。型を指定しないと wl-copy が中身から `application/pgp-encrypted` などと推測し、テキストとして貼り付けられなくなる）
   2. `xclip -selection clipboard` / `xsel -ib`（`DISPLAY` があるとき）
   3. `pbcopy`（macOS）
 - 上のどれも使えなければ **OSC 52** のエスケープシーケンスで端末に送る。SSH 越しでも動く。
+- OSC 52 は、端末が受け取ったかどうかを確かめられない（対応していない端末は黙って捨てる）。そのため「コピーした」とは表示しない。
+  - `VTE_VERSION` がある（GNOME Terminal・Ptyxis など VTE 系で、SSH 越しでない）とき：VTE は OSC 52 を無視するので、`✖ not copied: this terminal ignores OSC 52 — install wl-clipboard` とエラー表示する。
+  - それ以外：`sent via OSC 52 (unconfirmed) — if paste fails, install …` と警告表示する。
+  - 入れるべきパッケージ名（`wl-clipboard` / `xclip`）は `WAYLAND_DISPLAY` / `DISPLAY` から決める。
 - 平文をコピーしたときは `⚠ plaintext copied — clears in 30s` と表示し、`clipboard.clear_after_sec` 秒後にクリップボードを空にする。時間内に終了した場合も、終了時に空にする。ciphertext（armored）をコピーしたときは消さない。
 
 ## 6. 保持データとセキュリティ

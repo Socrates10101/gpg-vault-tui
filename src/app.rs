@@ -254,10 +254,14 @@ impl App {
     }
 
     pub fn flash(&mut self, text: impl Into<String>, level: Level) {
+        self.flash_for(text, level, 4);
+    }
+
+    fn flash_for(&mut self, text: impl Into<String>, level: Level, secs: u64) {
         self.flash = Some(Flash {
             text: text.into(),
             level,
-            until: Instant::now() + Duration::from_secs(4),
+            until: Instant::now() + Duration::from_secs(secs),
         });
     }
 
@@ -529,6 +533,18 @@ impl App {
         }
         let text = self.output.text.to_string();
         match clipboard::copy(&self.clipboard, text.as_bytes()) {
+            Ok(()) if self.clipboard == Backend::Osc52 => {
+                // The terminal may have dropped it; never claim success.
+                let (msg, failed) = clipboard::osc52_message(clipboard::real_env);
+                let secs = self.cfg.clipboard.clear_after_sec;
+                if !failed && self.output.kind == OutputKind::Plaintext && secs > 0 {
+                    self.clipboard_clear_at = Some(Instant::now() + Duration::from_secs(secs));
+                }
+                let level = if failed { Level::Error } else { Level::Warn };
+                self.flash_for(msg, level, 8);
+                // :wq must not quit when the copy surely went nowhere.
+                !failed
+            }
             Ok(()) => {
                 let secs = self.cfg.clipboard.clear_after_sec;
                 if self.output.kind == OutputKind::Plaintext && secs > 0 {

@@ -53,7 +53,14 @@ pub fn detect() -> Backend {
     if env_set("WAYLAND_DISPLAY")
         && let Some(p) = which("wl-copy")
     {
-        return cmd(p, &[], Some(&["--clear"]));
+        // Without --type, wl-copy guesses the MIME type from the content and
+        // offers an armored message only as application/pgp-encrypted, which
+        // text paste targets (terminals, browsers) don't accept.
+        return cmd(
+            p,
+            &["--type", "text/plain;charset=utf-8"],
+            Some(&["--clear"]),
+        );
     }
     if env_set("DISPLAY") {
         if let Some(p) = which("xclip") {
@@ -73,6 +80,59 @@ pub fn detect() -> Backend {
         return cmd(p, &[], None);
     }
     Backend::Osc52
+}
+
+/// OSC 52 cannot be confirmed: a terminal that doesn't support it drops the
+/// sequence silently. This says how much to trust it, from the environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Osc52Trust {
+    /// VTE terminals (GNOME Terminal, Ptyxis, Tilix, …) ignore OSC 52.
+    Ignored,
+    /// Unknown terminal: it may or may not have worked.
+    Unconfirmed,
+}
+
+pub fn osc52_trust(env: impl Fn(&str) -> Option<String>) -> Osc52Trust {
+    // Over SSH the local terminal decides, and VTE_VERSION is not forwarded.
+    let remote = env("SSH_CONNECTION").is_some_and(|v| !v.is_empty());
+    if !remote && env("VTE_VERSION").is_some_and(|v| !v.is_empty()) {
+        Osc52Trust::Ignored
+    } else {
+        Osc52Trust::Unconfirmed
+    }
+}
+
+/// The package to install so a real clipboard tool is found.
+pub fn tool_hint(env: impl Fn(&str) -> Option<String>) -> &'static str {
+    let set = |k: &str| env(k).is_some_and(|v| !v.is_empty());
+    if cfg!(target_os = "macos") {
+        "pbcopy"
+    } else if set("WAYLAND_DISPLAY") {
+        "wl-clipboard"
+    } else if set("DISPLAY") {
+        "xclip"
+    } else {
+        "wl-clipboard or xclip"
+    }
+}
+
+/// Status-bar message after a copy went out over OSC 52.
+pub fn osc52_message(env: impl Fn(&str) -> Option<String> + Copy) -> (String, bool) {
+    let tool = tool_hint(env);
+    match osc52_trust(env) {
+        Osc52Trust::Ignored => (
+            format!("✖ not copied: this terminal ignores OSC 52 — install {tool}"),
+            true,
+        ),
+        Osc52Trust::Unconfirmed => (
+            format!("sent via OSC 52 (unconfirmed) — if paste fails, install {tool}"),
+            false,
+        ),
+    }
+}
+
+pub fn real_env(k: &str) -> Option<String> {
+    std::env::var(k).ok()
 }
 
 fn osc52(data: &[u8]) -> std::io::Result<()> {
@@ -121,5 +181,61 @@ pub fn clear(backend: &Backend) -> Result<(), String> {
             .map(|_| ())
             .map_err(|e| e.to_string()),
         other => copy(other, b""),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + Copy + 'a {
+        move |k| {
+            vars.iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    #[test]
+    fn vte_ignores_osc52() {
+        assert_eq!(
+            osc52_trust(env(&[("VTE_VERSION", "8002")])),
+            Osc52Trust::Ignored
+        );
+        assert_eq!(osc52_trust(env(&[])), Osc52Trust::Unconfirmed);
+        assert_eq!(
+            osc52_trust(env(&[("VTE_VERSION", "")])),
+            Osc52Trust::Unconfirmed
+        );
+        // over SSH the local terminal handles it, whatever the remote env says
+        assert_eq!(
+            osc52_trust(env(&[
+                ("VTE_VERSION", "8002"),
+                ("SSH_CONNECTION", "a b c d")
+            ])),
+            Osc52Trust::Unconfirmed
+        );
+    }
+
+    #[test]
+    fn message_names_the_package() {
+        let (msg, err) = osc52_message(env(&[
+            ("VTE_VERSION", "8002"),
+            ("WAYLAND_DISPLAY", "wayland-0"),
+        ]));
+        assert!(err);
+        if cfg!(target_os = "macos") {
+            assert!(msg.contains("pbcopy"));
+        } else {
+            assert!(
+                msg.contains("not copied") && msg.contains("wl-clipboard"),
+                "{msg}"
+            );
+            let (msg, err) = osc52_message(env(&[("DISPLAY", ":0")]));
+            assert!(
+                !err && msg.contains("unconfirmed") && msg.contains("xclip"),
+                "{msg}"
+            );
+        }
     }
 }

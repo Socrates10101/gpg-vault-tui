@@ -22,7 +22,7 @@ It is a demo / learning / screencast tool. It does **not** send, store or log an
   time you replay it (`--seed`).
 - Glyph widths match the original text (CJK stays CJK-wide), so the layout never jitters.
 - `--mono` for no color, `--glyphs ascii` for plain-ASCII glyphs, `--animation none` to skip the effects.
-- Copy with `y`: `wl-copy` / `xclip` / `xsel` / `pbcopy`, or OSC 52 (works over SSH).
+- Copy OUTPUT with `Space y` / `:w`: `wl-copy` / `xclip` / `xsel` / `pbcopy`, or OSC 52 (works over SSH, if your terminal supports it).
 - Clear failure reasons: wrong key, bad passphrase, corrupt, untrusted or unknown recipient, …
 
 ## Install
@@ -105,6 +105,20 @@ App actions sit where vim has nothing: `Space` + a key (the status bar lists the
 `:wq` refuses to run on **plaintext** while `clipboard.clear_after_sec` is on. Copied
 plaintext is wiped from the clipboard when the app exits, so `:wq` would erase it right
 away. Use `:w`, paste it where it needs to go, then `:q`.
+
+### Clipboard
+
+`Space y` / `:w` use `wl-copy` (Wayland; always as `text/plain`), `xclip` / `xsel` (X11)
+or `pbcopy` (macOS). Without any of them it falls back to OSC 52, which the terminal may
+silently ignore: VTE-based terminals (GNOME Terminal, Ptyxis, Tilix) do. If the copy says
+`not copied` or `unconfirmed`, install a
+clipboard tool **where gpg-vault-tui runs**. Inside a toolbox/distrobox container, that
+means inside the container:
+
+```sh
+sudo dnf install wl-clipboard   # Fedora / toolbx (Wayland)
+sudo apt install wl-clipboard   # Debian / Ubuntu (Wayland); xclip for X11
+```
 
 ### Passphrases
 

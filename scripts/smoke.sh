@@ -67,7 +67,7 @@ paste() { printf '%s' "$1" | tmux load-buffer -; tmux paste-buffer -p -t "$SESSI
 
 # Loopback pinentry keeps the run deterministic (no GUI pinentry on CI).
 tmux -u new-session -d -s "$SESSION" -x 100 -y 30 \
-  "env DISPLAY= WAYLAND_DISPLAY= '$BIN' --seed 1 --speed 4 --pinentry loopback"
+  "env DISPLAY= WAYLAND_DISPLAY= VTE_VERSION= SSH_CONNECTION= '$BIN' --seed 1 --speed 4 --pinentry loopback"
 wait_for start "[INSERT]"
 
 # 1. encrypt to Alice (picker opens automatically), then decrypt the result
@@ -79,11 +79,13 @@ keys Enter
 wait_for encrypted "-----END PGP MESSAGE-----"
 wait_idle encrypted
 esc
+# macOS has pbcopy. Elsewhere no clipboard tool is visible here, so OSC 52
+# must not be reported as a confirmed copy.
 type_text ":w"
 keys Enter
 case "$(uname)" in
   Darwin) wait_for colon-w "copied via pbcopy" ;;
-  *) wait_for colon-w "OSC 52" ;; # no clipboard tool here: OSC 52 fallback
+  *) wait_for colon-w "sent via OSC 52 (unconfirmed)" ;;
 esac
 keys Space o
 wait_for output-to-input "decrypt"
