@@ -13,6 +13,7 @@ use crate::config::parse_hex_color;
 use crate::detect::Mode;
 use crate::editor::{char_width, wrap_rows};
 use crate::gpg::SigStatus;
+use crate::photo::{Attachment, FileKind};
 
 pub struct Theme {
     pub accent: Style,
@@ -26,6 +27,8 @@ pub struct Theme {
     pub warn: Style,
     pub badge: Style,
     pub selection: Style,
+    /// Truecolor is allowed (photo previews need it).
+    pub color: bool,
 }
 
 impl Theme {
@@ -45,6 +48,7 @@ impl Theme {
                 warn: bold,
                 badge: Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD),
                 selection: Style::new().add_modifier(Modifier::REVERSED),
+                color: false,
             };
         }
         let (r, g, b) = parse_hex_color(accent_hex).unwrap_or((0x6d, 0x4a, 0xff));
@@ -64,6 +68,7 @@ impl Theme {
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
             selection: Style::new().add_modifier(Modifier::REVERSED),
+            color: true,
         }
     }
 
@@ -126,8 +131,77 @@ fn pane<'a>(title: &'a str, theme: &Theme, focused: bool) -> Block<'a> {
         .title(Line::styled(format!(" {title} "), theme.header))
 }
 
+/// A file: its label on the first line, then the photo preview (or a note
+/// on why there is none).
+fn draw_file(f: &mut Frame, file: &mut Attachment, theme: &Theme, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let label = Line::styled(file.label(), theme.accent);
+    let note = match (&file.preview, file.kind) {
+        (Some(_), _) if theme.color => None,
+        (Some(_), _) => Some("no preview with --mono"),
+        (None, FileKind::Heic) => {
+            Some("HEIC has no preview here — it is encrypted / decrypted as is")
+        }
+        (None, FileKind::Image(_)) => {
+            Some("cannot decode this image — it is encrypted / decrypted as is")
+        }
+        (None, _) => None,
+    };
+    let mut head = vec![label];
+    if let Some(n) = note {
+        head.push(Line::styled(n, theme.dim));
+    }
+    let head_h = head.len() as u16;
+    f.render_widget(Paragraph::new(head).wrap(Wrap { trim: true }), area);
+    let Some(preview) = file.preview.as_mut().filter(|_| theme.color) else {
+        return;
+    };
+    let img = Rect {
+        y: area.y + head_h,
+        height: area.height.saturating_sub(head_h),
+        ..area
+    };
+    if img.height == 0 {
+        return;
+    }
+    let g = preview.grid(img.width, img.height);
+    let rgb = |c: [u8; 3]| Color::Rgb(c[0], c[1], c[2]);
+    let lines: Vec<Line> = (0..g.rows)
+        .map(|y| {
+            let has_bottom = (y as u32) * 2 + 1 < g.px_rows;
+            Line::from(
+                (0..g.cols)
+                    .map(|x| {
+                        let mut st = Style::new().fg(rgb(g.top(x, y)));
+                        if has_bottom {
+                            st = st.bg(rgb(g.bottom(x, y)));
+                        }
+                        Span::styled("▀", st)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    let x = img.x + (img.width - g.cols) / 2;
+    let at = Rect::new(x, img.y, g.cols, g.rows.min(img.height));
+    f.render_widget(Paragraph::new(lines), at);
+}
+
 fn draw_input(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
     let focused = matches!(app.overlay, Overlay::None);
+    if let Some(file) = app.attachment.as_mut() {
+        let arrow = format!(" ⏎ {} ", app.mode.label().to_lowercase());
+        let block = pane("INPUT", theme, focused)
+            .title_top(Line::styled(" [FILE] ", theme.dim).right_aligned())
+            .title_bottom(Line::styled(" Ctrl+K removes ", theme.dim).left_aligned())
+            .title_bottom(Line::styled(arrow, theme.accent).right_aligned());
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        draw_file(f, file, theme, inner);
+        return;
+    }
     let mode_tag = format!("[{}]", app.input_mode().label());
     let arrow = format!(" ⏎ {} ", app.mode.label().to_lowercase());
     let block = pane("INPUT", theme, focused)
@@ -143,7 +217,7 @@ fn draw_input(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
     }
     if app.editor.is_empty() {
         let hint = Paragraph::new(Line::styled(
-            "type or paste text · paste a PGP block to decrypt · Esc then Space ? for help",
+            "type or paste text · paste a PGP block to decrypt · :e <file> for a photo · Esc then Space ? for help",
             theme.dim,
         ))
         .wrap(Wrap { trim: false });
@@ -222,6 +296,11 @@ fn draw_output(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
         if let Some(t) = sig_title(&app.output.sig, theme) {
             block = block.title_top(t);
         }
+        if let Some(file) = &app.output.file {
+            block = block.title_bottom(
+                Line::styled(format!(" :w saves as {} ", file.name), theme.accent).right_aligned(),
+            );
+        }
         if app.output.kind == OutputKind::Ciphertext {
             let n = app.recipients.len();
             block = block.title_bottom(
@@ -279,6 +358,13 @@ fn draw_output(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
         return;
     }
 
+    if anim.phase == Phase::Done
+        && let Some(file) = app.output.file.as_mut()
+    {
+        draw_file(f, file, theme, inner);
+        return;
+    }
+
     // Total wrapped rows of the final text, for scroll clamping.
     let total = match anim.phase {
         Phase::Done => wrap_rows(app.output.text.as_slice(), width).len(),
@@ -300,6 +386,10 @@ fn draw_output(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
                 ),
                 Line::styled(
                     "Space k  recipients   Space s  sign   Space y  copy   Space o  output→input",
+                    theme.dim,
+                ),
+                Line::styled(
+                    ":e <file>  open a photo / file   Space p  paste a photo   :w <file>  save OUTPUT",
                     theme.dim,
                 ),
                 Line::styled(
@@ -395,7 +485,7 @@ fn draw_status(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     let left = Line::from(spans);
     let showcmd = app.vim.showcmd();
     let hint = if app.pending_leader {
-        " k:keys s:sign y:copy o:reuse m:mode ?:help ".to_string()
+        " k:keys s:sign y:copy o:reuse p:photo m:mode ?:help ".to_string()
     } else if !showcmd.is_empty() {
         format!(" {showcmd} ")
     } else {
@@ -449,10 +539,13 @@ const HELP: &[(&str, &str)] = &[
     ("Space s", "toggle signing"),
     ("Space y", "copy OUTPUT to clipboard"),
     ("Space o", "move OUTPUT to INPUT"),
+    (":e <file>", "open a photo / file"),
+    ("Space p", "paste a photo (local clipboard)"),
+    (":w <file>", "save OUTPUT (:w! overwrites)"),
     ("Tab / Space m", "switch ENCRYPT / DECRYPT"),
     ("PgUp PgDn", "scroll OUTPUT"),
     ("Ctrl+K", "clear everything"),
-    (":w  :q  :wq  ZZ", "copy / quit / copy + quit"),
+    (":w  :q  :wq  ZZ", "copy (save a file) / quit / + quit"),
     (":sh", "shell (gpg key management)"),
     ("Ctrl+C", "quit"),
     ("any key", "skip animation"),

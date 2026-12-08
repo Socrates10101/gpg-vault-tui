@@ -7,6 +7,7 @@ pub mod config;
 pub mod detect;
 pub mod editor;
 pub mod gpg;
+pub mod photo;
 pub mod picker;
 pub mod secret;
 pub mod ui;

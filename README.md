@@ -18,6 +18,10 @@ It is a demo / learning / screencast tool. It does **not** send, store or log an
 - Decrypt PGP messages and verify clearsigned text. Signature verdicts: ✔ good,
   ✖ bad, ? unverifiable, expired/revoked signer.
 - Pasting a `-----BEGIN PGP MESSAGE-----` block switches to DECRYPT on its own.
+- Photos and other files: open one with `:e photo.jpg` (or paste an image with `Space p`
+  on a local desktop), encrypt it, and see it again after decryption as a truecolor
+  half-block preview (works in any truecolor terminal, Alacritty included, and over SSH).
+  The file name travels inside the message; `:w` saves the decrypted file.
 - The animation is driven by a seeded RNG, so a recording looks the same every
   time you replay it (`--seed`).
 - Glyph widths match the original text (CJK stays CJK-wide), so the layout never jitters.
@@ -112,14 +116,17 @@ App actions sit where vim has nothing: `Space` + a key (the status bar lists the
 | `Ctrl+S` (any mode) / `Enter` | `:run` | run (encrypt / decrypt) |
 | `Space k` | `:recipients` | pick recipients (type to filter, `Space` multi-select, `Enter` confirm; a bare `Enter` keeps the current ones) |
 | `Space s` | `:sign` | toggle signing |
-| `Space y` | `:w`, `:copy` | copy OUTPUT to the clipboard (nothing is ever written to disk) |
+| `Space y` | `:w`, `:copy` | copy OUTPUT to the clipboard |
 | `Space o` | `:reuse` | move OUTPUT into INPUT (encrypt → decrypt round trip; `u` undoes it) |
+| | `:e <file>` | open a file: text goes into the editor, a photo or other binary file (≤ 16 MiB) becomes INPUT as a file |
+| `Space p` | | put the image on the clipboard into INPUT (`wl-paste` / `xclip`; not over SSH) |
+| | `:w <file>` | save OUTPUT to a file (mode 0600; `:w!` overwrites). On a decrypted file, a bare `:w` saves it under its own name in the current directory |
 | `Tab` / `Space m` | `:mode` | switch ENCRYPT ↔ DECRYPT (overrides auto-detect) |
 | `PgUp PgDn` / `Space j` `Space K` | | scroll OUTPUT |
 | `Space ?` / `F1` | `:help` | help |
 | | `:sh` | drop to `$SHELL` for key management (`gpg --import`, `--edit-key`, …) |
 | `ZQ` | `:q` `:q!` | quit |
-| `ZZ` | `:wq` `:x` | copy OUTPUT, then quit |
+| `ZZ` | `:wq` `:x` | copy OUTPUT (save it, if it is a file), then quit |
 | `Ctrl+K` (any mode) | | clear everything (works mid-animation; a running gpg finishes but its result is discarded) |
 | `Ctrl+C` (any mode) | | quit |
 | any key, during the animation | | skip to the end |
@@ -127,6 +134,23 @@ App actions sit where vim has nothing: `Space` + a key (the status bar lists the
 `:wq` refuses to run on **plaintext** while `clipboard.clear_after_sec` is on. Copied
 plaintext is wiped from the clipboard when the app exits, so `:wq` would erase it right
 away. Use `:w`, paste it where it needs to go, then `:q`.
+
+### Photos and files
+
+```
+:e ~/Pictures/cat.jpg     INPUT shows the photo · Ctrl+S encrypts it
+Space o, Ctrl+S           decrypt it again: OUTPUT shows the photo
+:w                        save it as cat.jpg (the name stored in the message)
+:w ~/out/cat2.jpg         or anywhere else
+```
+
+- While a file is in INPUT there is no text to edit; `Ctrl+K` removes it.
+- The preview uses `▀` with a truecolor foreground and background, so it needs no
+  terminal image protocol. `--mono` shows only the file's name, type and size.
+  JPEG, PNG, GIF and WebP are previewed; EXIF rotation is applied. HEIC (iPhone) and
+  other files are encrypted and decrypted as they are, without a preview.
+- A binary `.gpg` message or a large `.asc` opened with `:e` switches to DECRYPT.
+- Over SSH the terminal can paste text only, so use `:e` with a file on the remote side.
 
 ### Clipboard
 
@@ -172,7 +196,9 @@ What it does:
   `--auto-key-locate local --no-auto-key-retrieve`, because otherwise gpg will query
   WKD/keyservers for an unknown recipient or signer.
 - **No disk.** Data goes to gpg over stdin and comes back over stdout. No temp files, no
-  history, no logs. Passphrases (loopback mode) travel over an anonymous pipe.
+  history, no logs. Passphrases (loopback mode) travel over an anonymous pipe. The only
+  writes are the ones you ask for with `:w` (a file name, or `:w` on a decrypted file);
+  they are created with mode 0600 and never overwrite without `!`.
 - **Zeroization (best effort).** The input buffer, the plaintext output, passphrases and
   the buffers that carry data to and from gpg (stdin/stdout) are wiped with [`zeroize`] when cleared, grown or dropped.
   Rust cannot reach the copies made for rendering inside the TUI library, or the
