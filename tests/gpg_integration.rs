@@ -184,6 +184,7 @@ fn encrypt(
             recipients: to,
             sign: sign_as.is_some(),
             local_user: sign_as,
+            filename: None,
         },
         pin,
     )
@@ -207,7 +208,65 @@ fn roundtrip_unicode() {
     assert!(armored.starts_with("-----BEGIN PGP MESSAGE-----"));
     let d = g.decrypt(bytes(&armored), &Pinentry::Error).unwrap();
     assert_eq!(&*d.plaintext, msg);
+    assert!(d.binary.is_none());
     assert_eq!(d.sig, SigStatus::None);
+}
+
+#[test]
+fn roundtrip_binary_file_keeps_its_name() {
+    let Some(f) = fixture() else { return };
+    let g = f.main.gpg();
+    // PNG signature + bytes that are not UTF-8
+    let data: Vec<u8> = b"\x89PNG\r\n\x1a\n\0\xff\xfe"
+        .iter()
+        .copied()
+        .chain(0..=255)
+        .collect();
+    let armored = g
+        .encrypt(
+            EncryptRequest {
+                plaintext: Zeroizing::new(data.clone()),
+                recipients: std::slice::from_ref(&f.alice),
+                sign: false,
+                local_user: None,
+                filename: Some("my photo.png"),
+            },
+            &Pinentry::Error,
+        )
+        .unwrap()
+        .armored;
+    let d = g.decrypt(bytes(&armored), &Pinentry::Error).unwrap();
+    assert!(d.plaintext.is_empty());
+    assert_eq!(
+        d.binary.as_deref().map(|b| b.as_slice()),
+        Some(data.as_slice())
+    );
+    assert_eq!(d.filename.as_deref(), Some("my photo.png"));
+
+    // A binary (non-armored) message decrypts too.
+    let out = Command::new("gpg")
+        .env("GNUPGHOME", f.main.path())
+        .args(["--batch", "--no-tty", "--dearmor"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            use std::io::Write;
+            c.stdin.take().unwrap().write_all(armored.as_bytes())?;
+            c.wait_with_output()
+        })
+        .unwrap();
+    assert_eq!(
+        gpg_vault_tui::photo::sniff(&out.stdout),
+        gpg_vault_tui::photo::FileKind::PgpBinary
+    );
+    let d = g
+        .decrypt(Zeroizing::new(out.stdout), &Pinentry::Error)
+        .unwrap();
+    assert_eq!(
+        d.binary.as_deref().map(|b| b.as_slice()),
+        Some(data.as_slice())
+    );
 }
 
 #[test]

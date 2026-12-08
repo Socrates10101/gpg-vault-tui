@@ -184,6 +184,82 @@ pub fn clear(backend: &Backend) -> Result<(), String> {
     }
 }
 
+/// Image MIME type to take from a clipboard offering `types` (one per line):
+/// PNG first (lossless), then JPEG, then any other `image/*`.
+pub fn pick_image_type(types: &str) -> Option<&str> {
+    let list: Vec<&str> = types.lines().map(str::trim).collect();
+    ["image/png", "image/jpeg"]
+        .iter()
+        .find_map(|t| list.iter().find(|l| l == &t).copied())
+        .or_else(|| list.iter().find(|l| l.starts_with("image/")).copied())
+}
+
+fn image_ext(mime: &str) -> &'static str {
+    match mime {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "img",
+    }
+}
+
+fn read_cmd(program: &PathBuf, args: &[&str]) -> Result<Zeroizing<Vec<u8>>, String> {
+    let name = program.display();
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{name}: {e}"))?;
+    let out = crate::photo::read_limited(child.stdout.take().expect("piped stdout"));
+    if out.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().map_err(|e| format!("{name}: {e}"))?;
+    let out = out.map_err(|e| format!("clipboard image {e}"))?;
+    if !status.success() {
+        return Err(format!("{name} failed"));
+    }
+    Ok(out)
+}
+
+/// Read the image on the system clipboard. Returns its bytes and a file
+/// extension. Only local sessions have an image clipboard: over SSH the
+/// terminal can paste text only, so `:e <file>` is the way there.
+pub fn paste_image() -> Result<(Zeroizing<Vec<u8>>, &'static str), String> {
+    let no_image = || "no image on the clipboard".to_string();
+    if env_set("WAYLAND_DISPLAY")
+        && let Some(p) = which("wl-paste")
+    {
+        let types = read_cmd(&p, &["--list-types"])?;
+        let types = String::from_utf8_lossy(&types);
+        let t = pick_image_type(&types).ok_or_else(no_image)?;
+        let bytes = read_cmd(&p, &["--no-newline", "--type", t])?;
+        return Ok((bytes, image_ext(t)));
+    }
+    if env_set("DISPLAY")
+        && let Some(p) = which("xclip")
+    {
+        let types = read_cmd(&p, &["-selection", "clipboard", "-t", "TARGETS", "-o"])?;
+        let types = String::from_utf8_lossy(&types);
+        let t = pick_image_type(&types).ok_or_else(no_image)?;
+        let bytes = read_cmd(&p, &["-selection", "clipboard", "-t", t, "-o"])?;
+        return Ok((bytes, image_ext(t)));
+    }
+    if cfg!(target_os = "macos") {
+        return Err("image paste is not supported on macOS yet — use :e <file>".into());
+    }
+    if env_set("WAYLAND_DISPLAY") || env_set("DISPLAY") {
+        return Err(format!(
+            "image paste needs {} — or use :e <file>",
+            tool_hint(real_env)
+        ));
+    }
+    Err("no image clipboard here (over SSH?) — use :e <file>".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,5 +313,14 @@ mod tests {
                 "{msg}"
             );
         }
+    }
+
+    #[test]
+    fn picks_an_image_type() {
+        let t = "text/plain\nimage/jpeg\nimage/png\n";
+        assert_eq!(pick_image_type(t), Some("image/png"));
+        assert_eq!(pick_image_type("TARGETS\nimage/jpeg"), Some("image/jpeg"));
+        assert_eq!(pick_image_type("image/bmp"), Some("image/bmp"));
+        assert_eq!(pick_image_type("text/plain\nUTF8_STRING"), None);
     }
 }

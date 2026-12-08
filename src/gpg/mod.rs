@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
 
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 pub use keys::Key;
 pub use status::{Failure, SigStatus, Status};
@@ -57,7 +57,12 @@ struct RawOutput {
 
 #[derive(Debug)]
 pub struct Decrypted {
+    /// The plaintext when it is UTF-8 text; empty when `binary` is set.
     pub plaintext: Zeroizing<String>,
+    /// The plaintext when it is not text (a photo or other file).
+    pub binary: Option<Zeroizing<Vec<u8>>>,
+    /// File name stored in the message (`--set-filename`), if any.
+    pub filename: Option<String>,
     pub sig: SigStatus,
     pub messages: Vec<String>,
 }
@@ -88,6 +93,8 @@ pub struct EncryptRequest<'a> {
     pub recipients: &'a [String],
     pub sign: bool,
     pub local_user: Option<&'a str>,
+    /// Stored in the message, so the receiver gets the file name back.
+    pub filename: Option<&'a str>,
 }
 
 /// Read everything from `r` into a buffer that is zeroized when it grows.
@@ -109,6 +116,33 @@ fn read_secret(mut r: impl Read) -> io::Result<Zeroizing<Vec<u8>>> {
         out.extend_from_slice(&chunk[..n]);
     }
     Ok(out)
+}
+
+/// UTF-8 without NUL bytes (an empty message counts as text).
+fn is_text(bytes: &[u8]) -> bool {
+    !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok()
+}
+
+/// gpg percent-escapes spaces and control characters in status lines.
+fn percent_unescape(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Some(v) = std::str::from_utf8(&b[i + 1..i + 3])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 impl Gpg {
@@ -238,6 +272,10 @@ impl Gpg {
 
     pub fn encrypt(&self, req: EncryptRequest<'_>, pin: &Pinentry) -> Result<Encrypted, GpgError> {
         let mut args: Vec<&str> = vec!["--armor", "--encrypt"];
+        if let Some(name) = req.filename.filter(|n| !n.is_empty()) {
+            args.push("--set-filename");
+            args.push(name);
+        }
         for r in req.recipients {
             args.push("--recipient");
             args.push(r);
@@ -270,23 +308,29 @@ impl Gpg {
         let out = self.run(&["--decrypt"], armored, pin)?;
         match status::classify_decrypt(&out.status, &out.messages, out.exit_ok) {
             Ok(sig) => {
+                let filename = out
+                    .status
+                    .iter()
+                    .find(|st| st.keyword == "PLAINTEXT")
+                    .map(|st| percent_unescape(&st.rest_from(2)))
+                    .filter(|n| !n.is_empty() && n != "_CONSOLE");
                 let RawOutput {
                     mut stdout,
                     messages,
                     ..
                 } = out;
-                let bytes = std::mem::take(&mut *stdout);
-                let plaintext = match String::from_utf8(bytes) {
-                    Ok(s) => Zeroizing::new(s),
-                    Err(e) => {
-                        let mut bytes = e.into_bytes();
-                        let s = Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned());
-                        bytes.zeroize();
-                        s
-                    }
+                let (plaintext, binary) = if is_text(&stdout) {
+                    let bytes = std::mem::take(&mut *stdout);
+                    // is_text checked the encoding, so this never fails.
+                    let s = String::from_utf8(bytes).unwrap_or_default();
+                    (Zeroizing::new(s), None)
+                } else {
+                    (Zeroizing::new(String::new()), Some(stdout))
                 };
                 Ok(Decrypted {
                     plaintext,
+                    binary,
+                    filename,
                     sig,
                     messages,
                 })
@@ -321,5 +365,26 @@ impl Gpg {
             .output()?;
         // gpg exits 2 on an empty keyring in some versions; treat output as truth.
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unescapes_status_filenames() {
+        assert_eq!(percent_unescape("my%20photo.jpg"), "my photo.jpg");
+        assert_eq!(percent_unescape("100%"), "100%");
+        assert_eq!(percent_unescape("%zz"), "%zz");
+        assert_eq!(percent_unescape("写真%2"), "写真%2");
+    }
+
+    #[test]
+    fn text_or_binary() {
+        assert!(is_text("hello\n日本語".as_bytes()));
+        assert!(is_text(b""));
+        assert!(!is_text(b"a\0b"));
+        assert!(!is_text(b"\x89PNG\r\n"));
     }
 }

@@ -13,6 +13,7 @@ use crate::config::{Animation, Config, PinentryMode};
 use crate::detect::{self, Mode};
 use crate::editor::Editor;
 use crate::gpg::{self, EncryptRequest, Failure, Gpg, GpgError, Key, Pinentry, SigStatus};
+use crate::photo::{self, Attachment, FileKind};
 use crate::picker::{Picker, PickerResult};
 use crate::secret::SecretChars;
 use crate::vim::{self, Vim};
@@ -52,6 +53,9 @@ pub struct Output {
     pub sig: SigStatus,
     pub failure: Option<Failure>,
     pub messages: Vec<String>,
+    /// Decrypted plaintext that is not text (a photo or other file).
+    /// `text` then holds its one-line label, for the animation.
+    pub file: Option<Attachment>,
 }
 
 impl Output {
@@ -62,6 +66,7 @@ impl Output {
             sig: SigStatus::None,
             failure: None,
             messages: Vec::new(),
+            file: None,
         }
     }
 }
@@ -106,6 +111,7 @@ struct Job {
     recipients: Vec<String>,
     sign: bool,
     local_user: String,
+    filename: Option<String>,
 }
 
 impl Job {
@@ -117,6 +123,7 @@ impl Job {
                     recipients: &self.recipients,
                     sign: self.sign,
                     local_user: Some(&self.local_user),
+                    filename: self.filename.as_deref(),
                 },
                 pin,
             )),
@@ -133,10 +140,14 @@ struct WorkerMsg {
 
 pub const MAX_PASSPHRASE_TRIES: u8 = 3;
 
+const MSG_FILE_IN_INPUT: &str = "a file is in INPUT — Ctrl+K removes it";
+
 pub struct App {
     pub cfg: Config,
     pub gpg: Gpg,
     pub editor: Editor,
+    /// A file (photo) in INPUT, in place of the editor text.
+    pub attachment: Option<Attachment>,
     /// Vim state of the INPUT pane (mode, register, undo history).
     pub vim: Vim,
     pub mode: Mode,
@@ -200,6 +211,7 @@ impl App {
             sign: cfg.gpg.sign,
             gpg,
             editor: Editor::new(),
+            attachment: None,
             vim: Vim::new(),
             mode: Mode::Encrypt,
             mode_override: false,
@@ -331,6 +343,10 @@ impl App {
         if self.anim.is_busy() {
             return;
         }
+        if self.attachment.is_some() {
+            self.flash(MSG_FILE_IN_INPUT, Level::Warn);
+            return;
+        }
         self.vim.enter_insert(&self.editor);
         if !self.editor.insert_str(s) {
             self.flash("input truncated at 1 MiB", Level::Warn);
@@ -395,6 +411,21 @@ impl App {
                 _ => {} // not ZZ/ZQ: handle the key normally
             }
         }
+        if self.attachment.is_some() {
+            // No text to edit: only the app keys of NORMAL mode apply.
+            match k.code {
+                KeyCode::Esc => {}
+                KeyCode::Char(':' | ' ' | 'Z')
+                | KeyCode::Enter
+                | KeyCode::Tab
+                | KeyCode::BackTab
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+                | KeyCode::F(1) => self.on_app_key(k),
+                _ => self.flash(MSG_FILE_IN_INPUT, Level::Warn),
+            }
+            return;
+        }
         let out = self.vim.handle(&mut self.editor, k);
         if let Some(m) = out.message {
             let level = if m == vim::MSG_LIMIT {
@@ -436,6 +467,7 @@ impl App {
                 self.copy_output();
             }
             KeyCode::Char('o') => self.output_to_input(),
+            KeyCode::Char('p') => self.paste_image(),
             KeyCode::Char('m') => self.toggle_mode(),
             KeyCode::Char('j') => self.output_scroll += 1,
             KeyCode::Char('J') => self.output_scroll += 10,
@@ -483,6 +515,7 @@ impl App {
         self.cmdline = None;
         self.pending_z = false;
         self.editor.clear();
+        self.attachment = None;
         self.output = Output::empty();
         self.anim.cancel();
         self.job_kind = None;
@@ -503,7 +536,19 @@ impl App {
             self.flash("nothing in OUTPUT", Level::Warn);
             return;
         }
+        if let Some(file) = self.output.file.take() {
+            self.attach(file);
+            return;
+        }
         let text = self.output.text.to_string();
+        if text.len() > crate::editor::MAX_INPUT_BYTES {
+            // Too big for the editor (a photo's ciphertext): keep it as a file.
+            let bytes = Zeroizing::new(text.as_bytes().to_vec());
+            self.attach(Attachment::new("message.asc", bytes));
+            return;
+        }
+        // The ciphertext of a photo replaces the photo.
+        self.attachment = None;
         self.vim.checkpoint(&self.editor);
         self.editor.set_text(&text);
         self.editor.move_to_start();
@@ -529,6 +574,11 @@ impl App {
     fn copy_output(&mut self) -> bool {
         if !self.has_result() {
             self.flash("nothing to copy", Level::Warn);
+            return false;
+        }
+        if let Some(f) = &self.output.file {
+            let msg = format!("OUTPUT is a file — :w saves it as {}", f.name);
+            self.flash(msg, Level::Warn);
             return false;
         }
         let text = self.output.text.to_string();
@@ -589,11 +639,29 @@ impl App {
         }
     }
 
-    /// Execute a `:` command. Nothing is ever written to disk: `:w` copies
-    /// OUTPUT to the clipboard instead.
+    /// Execute a `:` command. `:w` copies OUTPUT to the clipboard; only
+    /// `:w <file>` (or `:w` on a decrypted file) writes to disk.
     pub fn run_command(&mut self, cmd: &str) {
-        match cmd.trim() {
+        let cmd = cmd.trim();
+        if let Some((name, arg)) = cmd.split_once(char::is_whitespace) {
+            let arg = arg.trim();
+            match name {
+                "w" | "w!" | "write" | "write!" => {
+                    self.save_output(Some(arg), name.ends_with('!'));
+                }
+                "e" | "e!" | "edit" | "edit!" => self.open_file(arg),
+                _ => self.flash(format!("E492: Not an editor command: {cmd}"), Level::Error),
+            }
+            return;
+        }
+        match cmd {
             "" => {}
+            "w" | "w!" | "write" | "write!" if self.output.file.is_some() => {
+                self.save_output(None, cmd.ends_with('!'));
+            }
+            "e" | "e!" | "edit" | "edit!" => {
+                self.flash("E32: No file name — :e <file>", Level::Error)
+            }
             "q" | "q!" | "quit" | "quit!" | "qa" | "qa!" | "qall" | "qall!" => {
                 self.should_quit = true
             }
@@ -628,6 +696,12 @@ impl App {
             self.should_quit = true;
             return;
         }
+        if self.output.file.is_some() {
+            if self.save_output(None, false) {
+                self.should_quit = true;
+            }
+            return;
+        }
         if self.output.kind == OutputKind::Plaintext && self.cfg.clipboard.clear_after_sec > 0 {
             // Copied plaintext is wiped from the clipboard on exit, so :wq
             // would copy and immediately erase it.
@@ -639,6 +713,139 @@ impl App {
         }
         if self.copy_output() {
             self.should_quit = true;
+        }
+    }
+
+    // ----------------------------------------------------------------- files
+
+    /// Put a file into INPUT, replacing any text there.
+    fn attach(&mut self, file: Attachment) {
+        if self.anim.is_busy() {
+            return;
+        }
+        self.editor.clear();
+        self.vim.reset();
+        // `reset` starts in INSERT; there is nothing to type into.
+        self.vim
+            .handle(&mut self.editor, KeyEvent::from(KeyCode::Esc));
+        self.input_scroll = 0;
+        self.output = Output::empty();
+        self.output_scroll = 0;
+        self.anim.reset();
+        self.mode_override = false;
+        self.mode = if matches!(file.kind, FileKind::PgpBinary | FileKind::PgpArmored) {
+            Mode::Decrypt
+        } else {
+            Mode::Encrypt
+        };
+        self.flash(file.label(), Level::Info);
+        self.attachment = Some(file);
+    }
+
+    /// `:e <file>`: text files go into the editor, anything else (photos,
+    /// binary `.gpg` messages) is attached as a file.
+    pub fn open_file(&mut self, arg: &str) {
+        if self.anim.is_busy() {
+            return;
+        }
+        let path = photo::expand_path(arg);
+        let bytes = match photo::read_file(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.flash(format!("cannot open {arg}: {e}"), Level::Error);
+                return;
+            }
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let fits_editor = matches!(photo::sniff(&bytes), FileKind::Other | FileKind::PgpArmored)
+            && bytes.len() <= crate::editor::MAX_INPUT_BYTES
+            && !bytes.contains(&0);
+        let text = fits_editor
+            .then(|| std::str::from_utf8(&bytes).ok())
+            .flatten();
+        let Some(text) = text else {
+            self.attach(Attachment::new(&name, bytes));
+            return;
+        };
+        self.attachment = None;
+        self.vim.checkpoint(&self.editor);
+        self.editor.set_text(text);
+        self.editor.move_to_start();
+        self.input_scroll = 0;
+        self.output = Output::empty();
+        self.output_scroll = 0;
+        self.anim.reset();
+        self.mode_override = false;
+        self.on_input_changed();
+        self.flash(
+            format!(
+                "{name}: {} ({})",
+                photo::human_size(bytes.len()),
+                self.mode.label()
+            ),
+            Level::Info,
+        );
+    }
+
+    /// `Space p`: attach the image on the system clipboard.
+    fn paste_image(&mut self) {
+        if self.anim.is_busy() {
+            return;
+        }
+        match clipboard::paste_image() {
+            Ok((bytes, ext)) => self.attach(Attachment::new(&format!("pasted.{ext}"), bytes)),
+            Err(e) => self.flash_for(e, Level::Error, 6),
+        }
+    }
+
+    /// Write OUTPUT to `path` (or, for a decrypted file, to its own name in
+    /// the current directory). Returns true if it was written.
+    fn save_output(&mut self, path: Option<&str>, overwrite: bool) -> bool {
+        if !self.has_result() {
+            self.flash("nothing to write", Level::Warn);
+            return false;
+        }
+        let path = match (path, &self.output.file) {
+            (Some(p), _) => photo::expand_path(p),
+            (None, Some(f)) => std::path::PathBuf::from(&f.name),
+            (None, None) => return false,
+        };
+        let text;
+        let bytes: &[u8] = match &self.output.file {
+            Some(f) => &f.bytes,
+            None => {
+                text = self.output.text.to_string();
+                text.as_bytes()
+            }
+        };
+        let size = photo::human_size(bytes.len());
+        let shown = path.display().to_string();
+        match photo::write_file(&path, bytes, overwrite) {
+            Ok(()) if self.output.kind == OutputKind::Plaintext => {
+                self.flash(
+                    format!("⚠ plaintext written to {shown} ({size})"),
+                    Level::Warn,
+                );
+                true
+            }
+            Ok(()) => {
+                self.flash(format!("wrote {shown} ({size})"), Level::Info);
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                self.flash(
+                    format!("E13: {shown} exists (add ! to overwrite: :w! {shown})"),
+                    Level::Error,
+                );
+                false
+            }
+            Err(e) => {
+                self.flash(format!("cannot write {shown}: {e}"), Level::Error);
+                false
+            }
         }
     }
 
@@ -757,13 +964,15 @@ impl App {
         if self.anim.is_busy() {
             return;
         }
-        if self.editor.is_empty() {
+        if self.editor.is_empty() && self.attachment.is_none() {
             self.flash("INPUT is empty", Level::Warn);
             return;
         }
         let kind = match self.mode {
             Mode::Encrypt => {
-                if let Some(a) = detect::detect(&self.editor.text()).filter(|a| a.mode().is_none())
+                if self.attachment.is_none()
+                    && let Some(a) =
+                        detect::detect(&self.editor.text()).filter(|a| a.mode().is_none())
                     && !self.mode_override
                 {
                     self.flash(
@@ -780,7 +989,10 @@ impl App {
             }
             Mode::Decrypt => Kind::Decrypt,
         };
-        self.source = SecretChars::from_text(&self.editor.text());
+        self.source = match &self.attachment {
+            Some(a) => SecretChars::from_text(&a.label()),
+            None => SecretChars::from_text(&self.editor.text()),
+        };
         self.output = Output::empty();
         self.output_scroll = 0;
         self.waiting_pinentry = false;
@@ -811,12 +1023,17 @@ impl App {
         {
             recipients.push(me);
         }
+        let (input, filename) = match &self.attachment {
+            Some(a) => (Zeroizing::new(a.bytes.to_vec()), Some(a.name.clone())),
+            None => (Zeroizing::new(self.editor.text().as_bytes().to_vec()), None),
+        };
         Some(Job {
             kind,
-            input: Zeroizing::new(self.editor.text().as_bytes().to_vec()),
+            input,
             recipients,
             sign: self.sign,
             local_user: self.cfg.gpg.local_user.clone(),
+            filename,
         })
     }
 
@@ -847,7 +1064,14 @@ impl App {
                 return self.finish_success();
             }
             JobResult::Decrypted(Ok(d)) => {
-                self.output.text = SecretChars::from_text(&d.plaintext);
+                match d.binary {
+                    Some(bytes) => {
+                        let file = Attachment::new(d.filename.as_deref().unwrap_or(""), bytes);
+                        self.output.text = SecretChars::from_text(&file.label());
+                        self.output.file = Some(file);
+                    }
+                    None => self.output.text = SecretChars::from_text(&d.plaintext),
+                }
                 self.output.kind = OutputKind::Plaintext;
                 self.output.sig = d.sig;
                 self.output.messages = d.messages;
@@ -918,6 +1142,7 @@ impl App {
     pub fn shutdown(&mut self) {
         self.clear_clipboard();
         self.editor.clear();
+        self.attachment = None;
         self.source.clear();
         self.output = Output::empty();
         if let Overlay::Passphrase(m) = &mut self.overlay {
@@ -1225,5 +1450,131 @@ mod tests {
         // keyring is unavailable (no gpg) → flash error instead of running
         assert!(!a.anim.is_busy());
         assert!(a.flash.is_some());
+    }
+
+    fn tiny_png() -> Vec<u8> {
+        let img = image::RgbImage::from_fn(4, 2, |x, _| image::Rgb([x as u8 * 60, 0, 0]));
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn colon_e_attaches_a_photo_and_keys_leave_it_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("cat.png");
+        std::fs::write(&p, tiny_png()).unwrap();
+        let mut a = app();
+        type_str(&mut a, "draft");
+        command(&mut a, &format!("e {}", p.display()));
+        let att = a.attachment.as_ref().expect("attached");
+        assert_eq!(att.name, "cat.png");
+        assert!(att.preview.is_some());
+        assert!(a.editor.is_empty(), "the photo replaces the text");
+        assert_eq!(a.mode, Mode::Encrypt);
+        assert_eq!(a.input_mode(), InputMode::Normal);
+        // typing or pasting does not edit (or drop) the photo
+        type_str(&mut a, "ihello");
+        a.handle_event(Event::Paste("text".into()));
+        assert!(a.editor.is_empty());
+        assert!(a.attachment.is_some());
+        assert_eq!(a.flash.as_ref().unwrap().text, MSG_FILE_IN_INPUT);
+        // its ciphertext moved to INPUT (Space o) replaces it
+        with_result(
+            &mut a,
+            OutputKind::Ciphertext,
+            "-----BEGIN PGP MESSAGE-----",
+        );
+        a.handle_event(key(KeyCode::Char(' ')));
+        a.handle_event(key(KeyCode::Char('o')));
+        assert!(a.attachment.is_none());
+        assert_eq!(&*a.editor.text(), "-----BEGIN PGP MESSAGE-----");
+        assert_eq!(a.mode, Mode::Decrypt);
+        // Ctrl+K removes a photo
+        command(&mut a, &format!("e {}", p.display()));
+        assert!(a.attachment.is_some());
+        a.handle_event(ctrl('k'));
+        assert!(a.attachment.is_none());
+    }
+
+    #[test]
+    fn colon_e_loads_text_files_into_the_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("msg.asc");
+        std::fs::write(
+            &p,
+            "-----BEGIN PGP MESSAGE-----\n\nabc\n-----END PGP MESSAGE-----\n",
+        )
+        .unwrap();
+        let mut a = app();
+        command(&mut a, &format!("e {}", p.display()));
+        assert!(a.attachment.is_none());
+        assert!(a.editor.text().starts_with("-----BEGIN PGP MESSAGE-----"));
+        assert_eq!(a.mode, Mode::Decrypt);
+
+        command(&mut a, "e /nonexistent/x.png");
+        assert_eq!(a.flash.as_ref().unwrap().level, Level::Error);
+        command(&mut a, "e");
+        assert!(a.flash.as_ref().unwrap().text.starts_with("E32"));
+    }
+
+    #[test]
+    fn colon_e_of_a_binary_message_switches_to_decrypt() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("msg.gpg");
+        std::fs::write(&p, b"\x85\x01\x0c\x03\xff\x00").unwrap();
+        let mut a = app();
+        command(&mut a, &format!("e {}", p.display()));
+        assert_eq!(a.attachment.as_ref().unwrap().kind, FileKind::PgpBinary);
+        assert_eq!(a.mode, Mode::Decrypt);
+    }
+
+    #[test]
+    fn decrypted_photo_is_saved_not_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = app();
+        let file = Attachment::new("cat.png", Zeroizing::new(tiny_png()));
+        let label = file.label();
+        with_result(&mut a, OutputKind::Plaintext, &label);
+        a.output.file = Some(file);
+        // (a bare `:w` saves under its own name in the cwd: not tested here)
+        let out = dir.path().join("out.png");
+        command(&mut a, &format!("w {}", out.display()));
+        assert_eq!(std::fs::read(&out).unwrap(), tiny_png());
+        assert!(a.flash.as_ref().unwrap().text.contains("plaintext written"));
+        // no overwrite without !
+        command(&mut a, &format!("w {}", out.display()));
+        assert!(a.flash.as_ref().unwrap().text.starts_with("E13"));
+        command(&mut a, &format!("w! {}", out.display()));
+        assert_eq!(a.flash.as_ref().unwrap().level, Level::Warn);
+        // Space y refuses
+        a.handle_event(key(KeyCode::Char(' ')));
+        a.handle_event(key(KeyCode::Char('y')));
+        assert!(a.flash.as_ref().unwrap().text.contains(":w saves it"));
+        // Space o puts it back in INPUT for re-encryption
+        a.handle_event(key(KeyCode::Char(' ')));
+        a.handle_event(key(KeyCode::Char('o')));
+        assert_eq!(a.attachment.as_ref().unwrap().name, "cat.png");
+        assert!(a.output.file.is_none());
+    }
+
+    #[test]
+    fn colon_w_file_writes_ciphertext() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("msg.asc");
+        let mut a = app();
+        with_result(
+            &mut a,
+            OutputKind::Ciphertext,
+            "-----BEGIN PGP MESSAGE-----",
+        );
+        command(&mut a, &format!("w {}", out.display()));
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            "-----BEGIN PGP MESSAGE-----"
+        );
+        assert_eq!(a.flash.as_ref().unwrap().level, Level::Info);
     }
 }
