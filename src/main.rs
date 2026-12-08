@@ -11,7 +11,7 @@ use ratatui::crossterm::terminal::{
 };
 
 use gpg_vault_tui::app::{App, InputMode, Suspend};
-use gpg_vault_tui::config::{Cli, Config};
+use gpg_vault_tui::config::{Cli, CliCommand, Config};
 use gpg_vault_tui::gpg::Gpg;
 use gpg_vault_tui::secret::harden_process;
 use gpg_vault_tui::ui::{self, Theme};
@@ -19,6 +19,9 @@ use gpg_vault_tui::ui::{self, Theme};
 fn main() {
     harden_process();
     let cli = Cli::parse();
+    if let Some(CliCommand::Update(args)) = &cli.command {
+        std::process::exit(gpg_vault_tui::update::run(args));
+    }
     let cfg = match Config::load(&cli) {
         Ok(c) => c,
         Err(e) => {

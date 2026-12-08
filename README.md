@@ -48,6 +48,28 @@ tar xzf "gpg-vault-tui-$V-$T.tar.gz" && install "gpg-vault-tui-$V-$T/gpg-vault-t
 The macOS binaries are not notarized. If you downloaded with a browser, clear the
 quarantine flag: `xattr -d com.apple.quarantine gpg-vault-tui`.
 
+### Updating
+
+```sh
+gpg-vault-tui update --check   # is there a newer release?
+gpg-vault-tui update           # update (asks for confirmation; -y to skip)
+```
+
+`update` works out how this copy was installed, and keeps network code out of the binary
+by handing the work to external tools:
+
+- **`cargo install`** (lives in `~/.cargo/bin`): runs
+  `cargo install --git … --tag <latest> --locked --force`.
+- **Release tarball**: `curl` downloads the tarball and `SHA256SUMS`, and the checksum is
+  verified. Then `gh attestation verify` checks that the tarball was built by this repo's
+  `release.yml` from that exact tag on a GitHub-hosted runner. Only then is the binary
+  swapped atomically. Without the [GitHub CLI](https://cli.github.com) the update
+  refuses to run, because a checksum from the same server proves integrity, not
+  authenticity.
+- **Homebrew**: use `brew upgrade`.
+
+`--version vX.Y.Z` installs a specific release; `--force` reinstalls the current one.
+
 ### From source
 
 Requires Rust ≥ 1.88.
@@ -144,7 +166,9 @@ typos don't fail silently. CLI flags override the file; see `gpg-vault-tui --hel
 
 What it does:
 
-- **No network.** The app itself never connects anywhere. Every gpg call gets
+- **No network.** The TUI never connects anywhere. The only exception is the explicit
+  `gpg-vault-tui update` command, which hands network access to `curl` / `gh` / `cargo`
+  and talks to github.com only. Nothing checks for updates in the background. Every gpg call gets
   `--auto-key-locate local --no-auto-key-retrieve`, because otherwise gpg will query
   WKD/keyservers for an unknown recipient or signer.
 - **No disk.** Data goes to gpg over stdin and comes back over stdout. No temp files, no

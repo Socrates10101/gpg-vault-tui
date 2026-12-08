@@ -7,7 +7,7 @@
 | バージョン | 0.1 |
 | 形式 | OSS / MIT |
 | 対象環境 | Linux, macOS |
-| 依存 | GnuPG ≥ 2.2 の `gpg` バイナリ。**ネットワーク機能なし** |
+| 依存 | GnuPG ≥ 2.2 の `gpg` バイナリ。**TUI はネットワーク機能なし**（明示的に実行する `update` だけが、外部コマンド経由で github.com と通信する） |
 | 実装 | Rust + ratatui (crossterm) |
 
 > v0.1 ドラフト（仮称 pgp-vault-tui）からの変更点は末尾の「改訂履歴」にまとめた。
@@ -190,6 +190,29 @@ INPUT の中に、行頭から始まる次のマーカーがあるかで判定�
 2. 「パスフレーズが必要」（No pinentry）で失敗したら、次のどちらかに進む。
    - **agent**：GUI 環境（`DISPLAY` か `WAYLAND_DISPLAY` が設定されている、または macOS）なら、通常の pinentry で再実行する。その間はフェーズ 1 をループし続ける。GUI 環境でなければ、**TUI を一時停止**（alternate screen を抜けて raw mode を解除）し、`GPG_TTY` を設定してから同期的に再実行する。終わったら TUI に戻り、フェーズ 2 に進む。
    - **loopback**：アプリ内のモーダルでパスフレーズを受け取る（入力は `●` でマスクする）。`--pinentry-mode loopback --passphrase-fd 3` で再実行する。fd 3 はパイプで、ファイルは作らない。パスフレーズを間違えた場合は最大 3 回まで聞き直す。パスフレーズを入れたバッファは使い終わったら zeroize する。
+
+## 3.4 更新（`gpg-vault-tui update`）
+
+- **通信は、利用者が明示的に実行したこのサブコマンドの中だけで行う。** TUI 自体は通信しない。起動時の自動チェックもしない。
+- 本体には HTTP/TLS の実装を持たず、外部コマンドに任せる（gpg と同じ考え方）。
+- インストール方法は、実行ファイルのパスから判別する。
+
+| 判別結果 | 更新方法 |
+|---|---|
+| `$CARGO_HOME/bin` にある | `cargo install --git … --tag <tag> --locked --force` を実行する |
+| Homebrew の配下にある | 何もせず、`brew upgrade` を案内する |
+| それ以外（リリースのバイナリ） | 下の手順で差し替える |
+
+- リリースのバイナリを差し替える手順：
+  1. `curl`（https のみ、TLS 1.2 以上）で tarball と `SHA256SUMS` を取得する。
+  2. 本体内で SHA-256 を照合する。
+  3. `gh attestation verify --repo … --signer-workflow …/release.yml --source-ref refs/tags/<tag> --deny-self-hosted-runners` で、ビルド元を検証する。
+  4. 展開した新しいバイナリの `--version` を確認する。
+  5. 同じディレクトリに置いてから rename で一気に差し替える。
+- `gh` がない場合は更新しない。同じサーバーから取った checksum だけでは、本物であることを証明できないため。
+- タグは `vX.Y.Z` の形だけを受け付ける。URL やコマンドの引数に入るので、入力を厳しく制限する。
+- 作業用の一時ディレクトリ（0700）には公開物しか置かず、終わったら消す。平文を一時ファイルにしない原則は保たれる。
+- オプション：`--check`（確認だけ）、`--version vX.Y.Z`（バージョンを指定）、`--force`（入れ直す）、`-y`（確認なしで実行）。
 
 ## 4. 設定
 

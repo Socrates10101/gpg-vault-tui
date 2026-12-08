@@ -10,4 +10,5 @@ pub mod gpg;
 pub mod picker;
 pub mod secret;
 pub mod ui;
+pub mod update;
 pub mod vim;

@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde::Deserialize;
 
 use crate::anim::GlyphSet;
@@ -123,10 +123,12 @@ pub struct Config {
 
 pub const DEFAULT_SEED: u64 = 0x6d4a_ff00_c17f_0042;
 
-/// GPG encryption & decryption, visualized. No network, no history.
+/// GPG encryption & decryption, visualized. No network (except `update`), no history.
 #[derive(Debug, Parser, Default)]
 #[command(name = "gpg-vault-tui", version, about)]
 pub struct Cli {
+    #[command(subcommand)]
+    pub command: Option<CliCommand>,
     /// Config file (default: $XDG_CONFIG_HOME/gpg-vault-tui/config.toml)
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
@@ -160,6 +162,13 @@ pub struct Cli {
     /// How to ask for passphrases
     #[arg(long, value_enum)]
     pub pinentry: Option<PinentryMode>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CliCommand {
+    /// Update to the latest release (the only command that uses the network,
+    /// via curl/gh/cargo; the TUI itself never connects anywhere)
+    Update(crate::update::UpdateArgs),
 }
 
 pub fn default_path() -> Option<PathBuf> {
@@ -322,6 +331,21 @@ mod tests {
         assert!(Config::default().apply(&bad).is_err());
         let bad = Cli::parse_from(["gpg-vault-tui", "--accent", "purple"]);
         assert!(Config::default().apply(&bad).is_err());
+    }
+
+    #[test]
+    fn update_subcommand_parses() {
+        let cli = Cli::parse_from(["gpg-vault-tui", "update", "--check"]);
+        match cli.command {
+            Some(CliCommand::Update(a)) => assert!(a.check && !a.yes),
+            other => panic!("{other:?}"),
+        }
+        let cli = Cli::parse_from(["gpg-vault-tui", "update", "--version", "v0.1.0", "-y"]);
+        match cli.command {
+            Some(CliCommand::Update(a)) => assert_eq!(a.version.as_deref(), Some("v0.1.0")),
+            other => panic!("{other:?}"),
+        }
+        assert!(Cli::parse_from(["gpg-vault-tui"]).command.is_none());
     }
 
     #[test]
