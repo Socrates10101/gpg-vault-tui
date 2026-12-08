@@ -321,6 +321,17 @@ fn meter(progress: f64) -> String {
 }
 
 fn draw_status(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
+    if let Some(cmd) = &app.cmdline {
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(":", theme.accent),
+                Span::raw(cmd.clone()),
+                Span::styled("█", theme.accent),
+            ])),
+            area,
+        );
+        return;
+    }
     let mut spans = vec![Span::styled(
         format!(
             " {}{} ",
@@ -359,7 +370,7 @@ fn draw_status(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     let right = Line::styled(
         match app.input_mode {
             InputMode::Insert => " Esc:commands  Ctrl+S:run ",
-            InputMode::Normal => " i:insert  ?:help ",
+            InputMode::Normal => " i:insert  :q quit  ?:help ",
         },
         theme.dim,
     )
@@ -396,6 +407,9 @@ const HELP: &[(&str, &str)] = &[
     ("↑↓ PgUp PgDn", "scroll OUTPUT"),
     ("Ctrl+K", "clear everything"),
     ("!", "shell (gpg key management)"),
+    (":w", "copy OUTPUT (like y)"),
+    (":q  :wq  :x", "quit / copy + quit"),
+    ("ZZ / ZQ", "copy + quit / quit"),
     ("q / Ctrl+C", "quit"),
     ("any key", "skip animation"),
 ];

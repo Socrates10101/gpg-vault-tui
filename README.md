@@ -83,8 +83,15 @@ The editor is modal, like vim. You start in **INSERT** mode, where keys type tex
 | `Ctrl+K` | any | clear everything (works mid-animation; a running gpg finishes but its result is discarded) |
 | `!` | NORMAL | drop to `$SHELL` for key management (`gpg --import`, `--edit-key`, …) |
 | `?` | NORMAL | help |
+| `:w` | NORMAL | copy OUTPUT (same as `y`; nothing is ever written to disk) |
+| `:q` `:q!` / `:wq` `:x` | NORMAL | quit / copy OUTPUT, then quit |
+| `ZZ` / `ZQ` | NORMAL | same as `:x` / `:q!` |
 | `q` / `Ctrl+C` | NORMAL / any | quit |
 | any key | during animation | skip to the end |
+
+`:wq` refuses to run on **plaintext** while `clipboard.clear_after_sec` is on. Copied
+plaintext is wiped from the clipboard when the app exits, so `:wq` would erase it right
+away. Use `:w`, paste it where it needs to go, then `:q`.
 
 ### Passphrases
 

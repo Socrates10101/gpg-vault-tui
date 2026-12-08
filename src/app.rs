@@ -157,6 +157,10 @@ pub struct App {
     pub waiting_pinentry: bool,
     pub should_quit: bool,
     pub suspend: Option<Suspend>,
+    /// vim-style `:` command line (NORMAL mode), while it is open.
+    pub cmdline: Option<String>,
+    /// First `Z` of `ZZ` / `ZQ` was pressed.
+    pending_z: bool,
     clipboard: Backend,
     clipboard_clear_at: Option<Instant>,
     job_kind: Option<Kind>,
@@ -210,6 +214,8 @@ impl App {
             waiting_pinentry: false,
             should_quit: false,
             suspend: None,
+            cmdline: None,
+            pending_z: false,
             clipboard: clipboard::detect(),
             clipboard_clear_at: None,
             job_kind: None,
@@ -354,6 +360,9 @@ impl App {
             self.after_anim_change();
             return;
         }
+        if self.cmdline.is_some() {
+            return self.on_cmdline_key(k);
+        }
         if ctrl {
             if k.code == KeyCode::Char('s') {
                 self.run();
@@ -405,7 +414,19 @@ impl App {
     }
 
     fn on_normal_key(&mut self, k: KeyEvent) {
+        if std::mem::take(&mut self.pending_z) {
+            match k.code {
+                KeyCode::Char('Z') => return self.write_quit(),
+                KeyCode::Char('Q') => {
+                    self.should_quit = true;
+                    return;
+                }
+                _ => {} // not ZZ/ZQ: handle the key normally
+            }
+        }
         match k.code {
+            KeyCode::Char(':') => self.cmdline = Some(String::new()),
+            KeyCode::Char('Z') => self.pending_z = true,
             KeyCode::Char('i') | KeyCode::Char('a') => self.input_mode = InputMode::Insert,
             KeyCode::Enter => self.run(),
             KeyCode::Tab | KeyCode::BackTab => {
@@ -424,7 +445,9 @@ impl App {
                     Level::Info,
                 );
             }
-            KeyCode::Char('y') => self.copy_output(),
+            KeyCode::Char('y') => {
+                self.copy_output();
+            }
             KeyCode::Char('o') => self.output_to_input(),
             KeyCode::Char('!') => self.suspend = Some(Suspend::Shell),
             KeyCode::Char('?') => self.overlay = Overlay::Help,
@@ -449,6 +472,8 @@ impl App {
     }
 
     fn clear_all(&mut self) {
+        self.cmdline = None;
+        self.pending_z = false;
         self.editor.clear();
         self.output = Output::empty();
         self.anim.cancel();
@@ -485,10 +510,15 @@ impl App {
 
     // ------------------------------------------------------------ clipboard
 
-    fn copy_output(&mut self) {
-        if self.output.kind == OutputKind::Empty || !matches!(self.anim.phase, Phase::Done) {
+    fn has_result(&self) -> bool {
+        self.output.kind != OutputKind::Empty && matches!(self.anim.phase, Phase::Done)
+    }
+
+    /// Copy OUTPUT to the clipboard. Returns true if something was copied.
+    fn copy_output(&mut self) -> bool {
+        if !self.has_result() {
             self.flash("nothing to copy", Level::Warn);
-            return;
+            return false;
         }
         let text = self.output.text.to_string();
         match clipboard::copy(&self.clipboard, text.as_bytes()) {
@@ -505,8 +535,73 @@ impl App {
                 } else {
                     self.flash(format!("copied via {}", self.clipboard.name()), Level::Info);
                 }
+                true
             }
-            Err(e) => self.flash(format!("copy failed: {e}"), Level::Error),
+            Err(e) => {
+                self.flash(format!("copy failed: {e}"), Level::Error);
+                false
+            }
+        }
+    }
+
+    // ----------------------------------------------------- vim command line
+
+    fn on_cmdline_key(&mut self, k: KeyEvent) {
+        let Some(line) = self.cmdline.as_mut() else {
+            return;
+        };
+        match k.code {
+            KeyCode::Esc => self.cmdline = None,
+            KeyCode::Enter => {
+                let cmd = self.cmdline.take().unwrap_or_default();
+                self.run_command(&cmd);
+            }
+            KeyCode::Backspace => {
+                if line.pop().is_none() {
+                    self.cmdline = None;
+                }
+            }
+            KeyCode::Char(c) => line.push(c),
+            _ => {}
+        }
+    }
+
+    /// Execute a `:` command. Nothing is ever written to disk: `:w` copies
+    /// OUTPUT to the clipboard instead.
+    pub fn run_command(&mut self, cmd: &str) {
+        match cmd.trim() {
+            "" => {}
+            "q" | "q!" | "quit" | "quit!" | "qa" | "qa!" | "qall" | "qall!" => {
+                self.should_quit = true
+            }
+            "w" | "w!" | "write" => {
+                self.copy_output();
+            }
+            "wq" | "wq!" | "x" | "x!" | "xit" | "exit" | "wqa" | "xa" => self.write_quit(),
+            other => self.flash(
+                format!("E492: Not an editor command: {other}"),
+                Level::Error,
+            ),
+        }
+    }
+
+    /// `:wq` / `:x` / `ZZ`: copy OUTPUT (if any), then quit.
+    fn write_quit(&mut self) {
+        if !self.has_result() {
+            self.should_quit = true;
+            return;
+        }
+        if self.output.kind == OutputKind::Plaintext && self.cfg.clipboard.clear_after_sec > 0 {
+            // Copied plaintext is wiped from the clipboard on exit, so :wq
+            // would copy and immediately erase it.
+            self.flash(
+                "plaintext is wiped from the clipboard on exit — :w to copy, then :q",
+                Level::Error,
+            );
+            return;
+        }
+        if self.copy_output() {
+            self.should_quit = true;
         }
     }
 
@@ -818,6 +913,13 @@ mod tests {
         let gpg = Gpg::new(&cfg.gpg.binary);
         let mut a = App::new(cfg, gpg);
         a.flash = None;
+        // Never touch the real clipboard (or the test's stdout) from tests.
+        // `cat` drains stdin; `true` would exit first and the write could EPIPE.
+        a.clipboard = Backend::Command {
+            program: "cat".into(),
+            args: vec![],
+            clear_args: None,
+        };
         a
     }
 
@@ -825,6 +927,119 @@ mod tests {
         for c in s.chars() {
             a.handle_event(key(KeyCode::Char(c)));
         }
+    }
+
+    fn with_result(a: &mut App, kind: OutputKind, text: &str) {
+        a.output.text = SecretChars::from_text(text);
+        a.output.kind = kind;
+        a.anim.start(Kind::Encrypt);
+        a.anim.skip();
+        a.anim.succeed(text.len());
+        assert_eq!(a.anim.phase, Phase::Done);
+    }
+
+    fn command(a: &mut App, cmd: &str) {
+        a.handle_event(key(KeyCode::Esc));
+        a.handle_event(key(KeyCode::Char(':')));
+        type_str(a, cmd);
+        a.handle_event(key(KeyCode::Enter));
+    }
+
+    #[test]
+    fn colon_wq_typed_in_insert_mode_is_just_text() {
+        let mut a = app();
+        type_str(&mut a, ":wq");
+        assert!(!a.should_quit);
+        assert_eq!(&*a.editor.text(), ":wq");
+    }
+
+    #[test]
+    fn colon_q_quits() {
+        for cmd in ["q", "q!", "qa", "quit"] {
+            let mut a = app();
+            command(&mut a, cmd);
+            assert!(a.should_quit, ":{cmd}");
+        }
+    }
+
+    #[test]
+    fn colon_wq_without_output_just_quits() {
+        let mut a = app();
+        command(&mut a, "wq");
+        assert!(a.should_quit);
+    }
+
+    #[test]
+    fn colon_wq_copies_ciphertext_then_quits() {
+        let mut a = app();
+        with_result(
+            &mut a,
+            OutputKind::Ciphertext,
+            "-----BEGIN PGP MESSAGE-----",
+        );
+        command(&mut a, "x");
+        assert!(a.should_quit);
+        assert!(a.flash.as_ref().unwrap().text.starts_with("copied"));
+    }
+
+    #[test]
+    fn colon_wq_refuses_plaintext_that_would_be_wiped() {
+        let mut a = app();
+        with_result(&mut a, OutputKind::Plaintext, "secret");
+        command(&mut a, "wq");
+        assert!(!a.should_quit);
+        assert_eq!(a.flash.as_ref().unwrap().level, Level::Error);
+        // :w copies it (with the usual auto-clear), :q leaves
+        command(&mut a, "w");
+        let f = &a.flash.as_ref().unwrap().text;
+        assert!(f.contains("clears in"), "{f}");
+        command(&mut a, "q");
+        assert!(a.should_quit);
+    }
+
+    #[test]
+    fn colon_wq_copies_plaintext_when_auto_clear_is_off() {
+        let mut a = app();
+        a.cfg.clipboard.clear_after_sec = 0;
+        with_result(&mut a, OutputKind::Plaintext, "secret");
+        command(&mut a, "wq");
+        assert!(a.should_quit);
+    }
+
+    #[test]
+    fn zz_and_zq() {
+        let mut a = app();
+        a.handle_event(key(KeyCode::Esc));
+        a.handle_event(key(KeyCode::Char('Z')));
+        a.handle_event(key(KeyCode::Char('Q')));
+        assert!(a.should_quit);
+
+        let mut a = app();
+        a.handle_event(key(KeyCode::Esc));
+        a.handle_event(key(KeyCode::Char('Z')));
+        a.handle_event(key(KeyCode::Char('Z')));
+        assert!(a.should_quit);
+
+        // Z followed by another key is not a quit
+        let mut a = app();
+        a.handle_event(key(KeyCode::Esc));
+        a.handle_event(key(KeyCode::Char('Z')));
+        a.handle_event(key(KeyCode::Char('i')));
+        assert!(!a.should_quit);
+        assert_eq!(a.input_mode, InputMode::Insert);
+    }
+
+    #[test]
+    fn unknown_command_and_escape() {
+        let mut a = app();
+        command(&mut a, "foo");
+        assert!(!a.should_quit);
+        assert!(a.flash.as_ref().unwrap().text.starts_with("E492"));
+        a.handle_event(key(KeyCode::Char(':')));
+        type_str(&mut a, "q");
+        a.handle_event(key(KeyCode::Esc));
+        assert!(a.cmdline.is_none());
+        assert!(!a.should_quit);
     }
 
     #[test]

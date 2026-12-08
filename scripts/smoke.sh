@@ -79,6 +79,12 @@ keys Enter
 wait_for encrypted "-----END PGP MESSAGE-----"
 wait_idle encrypted
 esc
+type_text ":w"
+keys Enter
+case "$(uname)" in
+  Darwin) wait_for colon-w "copied via pbcopy" ;;
+  *) wait_for colon-w "OSC 52" ;; # no clipboard tool here: OSC 52 fallback
+esac
 keys o
 wait_for output-to-input "decrypt"
 keys Enter
@@ -118,9 +124,10 @@ keys C-s
 wait_for corrupt "corrupt"
 wait_idle corrupt
 
-# 4. quit cleanly
+# 4. quit cleanly with the vim command line
 esc
-keys q
+type_text ":q"
+keys Enter
 waited=0
 while tmux has-session -t "$SESSION" 2>/dev/null; do
   sleep 0.2
