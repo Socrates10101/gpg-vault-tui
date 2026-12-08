@@ -1,0 +1,880 @@
+//! Application state and input handling (no terminal I/O here).
+
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::anim::{Anim, Kind, Phase, Timing};
+use crate::clipboard::{self, Backend};
+use crate::config::{Animation, Config, PinentryMode};
+use crate::detect::{self, Mode};
+use crate::editor::Editor;
+use crate::gpg::{self, EncryptRequest, Failure, Gpg, GpgError, Key, Pinentry, SigStatus};
+use crate::picker::{Picker, PickerResult};
+use crate::secret::SecretChars;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputMode {
+    Insert,
+    Normal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recipient {
+    pub spec: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct Flash {
+    pub text: String,
+    pub level: Level,
+    pub until: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputKind {
+    Empty,
+    Ciphertext,
+    Plaintext,
+}
+
+pub struct Output {
+    pub text: SecretChars,
+    pub kind: OutputKind,
+    pub sig: SigStatus,
+    pub failure: Option<Failure>,
+    pub messages: Vec<String>,
+}
+
+impl Output {
+    fn empty() -> Self {
+        Self {
+            text: SecretChars::new(),
+            kind: OutputKind::Empty,
+            sig: SigStatus::None,
+            failure: None,
+            messages: Vec::new(),
+        }
+    }
+}
+
+pub struct PassModal {
+    pub input: Zeroizing<String>,
+    pub error: Option<String>,
+    pub attempt: u8,
+    /// Submitted and waiting for gpg; further input is ignored.
+    pub pending: bool,
+}
+
+pub enum Overlay {
+    None,
+    Help,
+    Picker { picker: Picker, run_after: bool },
+    Passphrase(PassModal),
+}
+
+/// Work that needs the real terminal (TUI suspended).
+pub enum Suspend {
+    Shell,
+    GpgTty,
+}
+
+/// What a running gpg job is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Probe,
+    Agent,
+    Loopback,
+}
+
+enum JobResult {
+    Encrypted(Result<gpg::Encrypted, GpgError>),
+    Decrypted(Result<gpg::Decrypted, GpgError>),
+}
+
+struct Job {
+    kind: Kind,
+    input: Zeroizing<Vec<u8>>,
+    recipients: Vec<String>,
+    sign: bool,
+    local_user: String,
+}
+
+impl Job {
+    fn execute(self, gpg: &Gpg, pin: &Pinentry) -> JobResult {
+        match self.kind {
+            Kind::Encrypt => JobResult::Encrypted(gpg.encrypt(
+                EncryptRequest {
+                    plaintext: self.input,
+                    recipients: &self.recipients,
+                    sign: self.sign,
+                    local_user: Some(&self.local_user),
+                },
+                pin,
+            )),
+            Kind::Decrypt => JobResult::Decrypted(gpg.decrypt(self.input, pin)),
+        }
+    }
+}
+
+struct WorkerMsg {
+    run: u64,
+    stage: Stage,
+    result: JobResult,
+}
+
+pub const MAX_PASSPHRASE_TRIES: u8 = 3;
+
+pub struct App {
+    pub cfg: Config,
+    pub gpg: Gpg,
+    pub editor: Editor,
+    pub input_mode: InputMode,
+    pub mode: Mode,
+    pub mode_override: bool,
+    pub recipients: Vec<Recipient>,
+    pub sign: bool,
+    pub keys: Vec<Key>,
+    pub anim: Anim,
+    /// Snapshot of the input being scrambled in phase 1.
+    pub source: SecretChars,
+    pub output: Output,
+    pub output_scroll: usize,
+    pub input_scroll: usize,
+    pub overlay: Overlay,
+    pub flash: Option<Flash>,
+    pub waiting_pinentry: bool,
+    pub should_quit: bool,
+    pub suspend: Option<Suspend>,
+    clipboard: Backend,
+    clipboard_clear_at: Option<Instant>,
+    job_kind: Option<Kind>,
+    tx: Sender<WorkerMsg>,
+    rx: Receiver<WorkerMsg>,
+}
+
+fn gui_session() -> bool {
+    cfg!(target_os = "macos")
+        || ["DISPLAY", "WAYLAND_DISPLAY"]
+            .iter()
+            .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+}
+
+/// Name of the controlling terminal (for `GPG_TTY`).
+pub fn tty_name() -> Option<String> {
+    // SAFETY: ttyname returns a pointer to static storage or NULL.
+    unsafe {
+        let p = libc::ttyname(0);
+        if p.is_null() {
+            return None;
+        }
+        Some(std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned())
+    }
+}
+
+impl App {
+    pub fn new(cfg: Config, gpg: Gpg) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let timing = Timing {
+            tick_ms: cfg.ui.tick_rate_ms,
+            speed: cfg.ui.speed,
+            enabled: cfg.ui.animation == Animation::Full,
+        };
+        let mut app = Self {
+            anim: Anim::new(cfg.seed, timing),
+            sign: cfg.gpg.sign,
+            gpg,
+            editor: Editor::new(),
+            input_mode: InputMode::Insert,
+            mode: Mode::Encrypt,
+            mode_override: false,
+            recipients: Vec::new(),
+            keys: Vec::new(),
+            source: SecretChars::new(),
+            output: Output::empty(),
+            output_scroll: 0,
+            input_scroll: 0,
+            overlay: Overlay::None,
+            flash: None,
+            waiting_pinentry: false,
+            should_quit: false,
+            suspend: None,
+            clipboard: clipboard::detect(),
+            clipboard_clear_at: None,
+            job_kind: None,
+            tx,
+            rx,
+            cfg,
+        };
+        app.reload_keys();
+        app.apply_default_recipient();
+        app
+    }
+
+    pub fn reload_keys(&mut self) {
+        match self.gpg.list_keys() {
+            Ok(k) => self.keys = k,
+            Err(e) => self.flash(format!("cannot list keys: {e}"), Level::Error),
+        }
+    }
+
+    fn apply_default_recipient(&mut self) {
+        let spec = self.cfg.gpg.default_recipient.trim().to_string();
+        if spec.is_empty() {
+            return;
+        }
+        self.recipients = vec![match gpg::keys::resolve(&self.keys, &spec) {
+            Some(k) => Recipient {
+                spec: k.fpr.clone(),
+                label: k.uid.clone(),
+            },
+            None => Recipient {
+                label: spec.clone(),
+                spec,
+            },
+        }];
+    }
+
+    pub fn flash(&mut self, text: impl Into<String>, level: Level) {
+        self.flash = Some(Flash {
+            text: text.into(),
+            level,
+            until: Instant::now() + Duration::from_secs(4),
+        });
+    }
+
+    pub fn clipboard_name(&self) -> String {
+        self.clipboard.name()
+    }
+
+    // ---------------------------------------------------------------- events
+
+    pub fn on_tick(&mut self) {
+        self.anim.on_tick();
+        self.after_anim_change();
+        if self
+            .flash
+            .as_ref()
+            .is_some_and(|f| Instant::now() >= f.until)
+        {
+            self.flash = None;
+        }
+        if self.clipboard_clear_at.is_some_and(|t| Instant::now() >= t) {
+            self.clear_clipboard();
+            self.flash("clipboard cleared", Level::Info);
+        }
+    }
+
+    fn after_anim_change(&mut self) {
+        // Phase 1 is over: the scrambled input snapshot is no longer needed.
+        if !matches!(self.anim.phase, Phase::Scrambling { .. }) && !self.source.is_empty() {
+            self.source.clear();
+        }
+    }
+
+    pub fn drain_worker(&mut self) {
+        while let Ok(msg) = self.rx.try_recv() {
+            if msg.run == self.anim.run {
+                self.on_result(msg.stage, msg.result);
+            }
+        }
+    }
+
+    pub fn handle_event(&mut self, ev: Event) {
+        match ev {
+            Event::Key(k) if k.kind != KeyEventKind::Release => self.on_key(k),
+            Event::Paste(mut s) => {
+                self.on_paste(&s);
+                s.zeroize();
+            }
+            _ => {}
+        }
+    }
+
+    fn on_paste(&mut self, s: &str) {
+        match &mut self.overlay {
+            Overlay::Passphrase(m) => {
+                m.input.push_str(s.trim_end_matches(['\r', '\n']));
+                return;
+            }
+            Overlay::Picker { picker, .. } => {
+                s.chars()
+                    .filter(|c| !c.is_control())
+                    .for_each(|c| picker.type_char(c));
+                return;
+            }
+            Overlay::Help => self.overlay = Overlay::None,
+            Overlay::None => {}
+        }
+        if self.anim.is_busy() {
+            return;
+        }
+        self.input_mode = InputMode::Insert;
+        if !self.editor.insert_str(s) {
+            self.flash("input truncated at 1 MiB", Level::Warn);
+        }
+        self.on_input_changed();
+    }
+
+    fn on_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && k.code == KeyCode::Char('c') {
+            self.should_quit = true;
+            return;
+        }
+        match self.overlay {
+            Overlay::Help => {
+                self.overlay = Overlay::None;
+                return;
+            }
+            Overlay::Picker { .. } => return self.on_picker_key(k),
+            Overlay::Passphrase(_) => return self.on_pass_key(k),
+            Overlay::None => {}
+        }
+        // Any key during the animation skips to the end.
+        if self.anim.is_busy() {
+            self.anim.skip();
+            self.after_anim_change();
+            return;
+        }
+        if ctrl {
+            match k.code {
+                KeyCode::Char('s') => self.run(),
+                KeyCode::Char('k') => self.clear_all(),
+                _ => {}
+            }
+            return;
+        }
+        match self.input_mode {
+            InputMode::Insert => self.on_insert_key(k),
+            InputMode::Normal => self.on_normal_key(k),
+        }
+    }
+
+    fn on_insert_key(&mut self, k: KeyEvent) {
+        let e = &mut self.editor;
+        let mut changed = false;
+        match k.code {
+            KeyCode::Esc => self.input_mode = InputMode::Normal,
+            KeyCode::Enter => {
+                changed = true;
+                if !e.insert_char('\n') {
+                    self.flash("input is limited to 1 MiB", Level::Warn);
+                }
+            }
+            KeyCode::Char(c) => {
+                changed = true;
+                if !e.insert_char(c) {
+                    self.flash("input is limited to 1 MiB", Level::Warn);
+                }
+            }
+            KeyCode::Backspace => {
+                e.backspace();
+                changed = true;
+            }
+            KeyCode::Delete => {
+                e.delete();
+                changed = true;
+            }
+            KeyCode::Left => e.left(),
+            KeyCode::Right => e.right(),
+            KeyCode::Up => e.up(),
+            KeyCode::Down => e.down(),
+            KeyCode::Home => e.home(),
+            KeyCode::End => e.end(),
+            _ => {}
+        }
+        if changed {
+            self.on_input_changed();
+        }
+    }
+
+    fn on_normal_key(&mut self, k: KeyEvent) {
+        match k.code {
+            KeyCode::Char('i') | KeyCode::Char('a') => self.input_mode = InputMode::Insert,
+            KeyCode::Enter => self.run(),
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.mode = self.mode.toggled();
+                self.mode_override = true;
+            }
+            KeyCode::Char('k') => self.open_picker(false),
+            KeyCode::Char('s') => {
+                self.sign = !self.sign;
+                self.flash(
+                    if self.sign {
+                        "signing: on"
+                    } else {
+                        "signing: off"
+                    },
+                    Level::Info,
+                );
+            }
+            KeyCode::Char('y') => self.copy_output(),
+            KeyCode::Char('o') => self.output_to_input(),
+            KeyCode::Char('!') => self.suspend = Some(Suspend::Shell),
+            KeyCode::Char('?') => self.overlay = Overlay::Help,
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Up => self.output_scroll = self.output_scroll.saturating_sub(1),
+            KeyCode::Down => self.output_scroll += 1,
+            KeyCode::PageUp => self.output_scroll = self.output_scroll.saturating_sub(10),
+            KeyCode::PageDown => self.output_scroll += 10,
+            KeyCode::Home => self.output_scroll = 0,
+            _ => {}
+        }
+    }
+
+    fn on_input_changed(&mut self) {
+        if self.editor.is_empty() {
+            self.mode_override = false;
+        }
+        if self.cfg.ui.auto_mode && !self.mode_override {
+            let text = self.editor.text();
+            self.mode = detect::auto_mode(&text);
+        }
+    }
+
+    fn clear_all(&mut self) {
+        self.editor.clear();
+        self.output = Output::empty();
+        self.anim.reset();
+        self.source.clear();
+        self.mode_override = false;
+        self.mode = Mode::Encrypt;
+        self.output_scroll = 0;
+        self.input_scroll = 0;
+        self.input_mode = InputMode::Insert;
+        self.flash("cleared", Level::Info);
+    }
+
+    fn output_to_input(&mut self) {
+        if self.output.kind == OutputKind::Empty || self.output.text.is_empty() {
+            self.flash("nothing in OUTPUT", Level::Warn);
+            return;
+        }
+        let text = self.output.text.to_string();
+        self.editor.set_text(&text);
+        self.editor.move_to_start();
+        self.input_scroll = 0;
+        self.output = Output::empty();
+        self.anim.reset();
+        self.mode_override = false;
+        self.output_scroll = 0;
+        self.on_input_changed();
+        self.flash(
+            format!("output → input ({})", self.mode.label()),
+            Level::Info,
+        );
+    }
+
+    // ------------------------------------------------------------ clipboard
+
+    fn copy_output(&mut self) {
+        if self.output.kind == OutputKind::Empty || !matches!(self.anim.phase, Phase::Done) {
+            self.flash("nothing to copy", Level::Warn);
+            return;
+        }
+        let text = self.output.text.to_string();
+        match clipboard::copy(&self.clipboard, text.as_bytes()) {
+            Ok(()) => {
+                let secs = self.cfg.clipboard.clear_after_sec;
+                if self.output.kind == OutputKind::Plaintext && secs > 0 {
+                    self.clipboard_clear_at = Some(Instant::now() + Duration::from_secs(secs));
+                    self.flash(
+                        format!("⚠ plaintext copied — clears in {secs}s"),
+                        Level::Warn,
+                    );
+                } else if self.output.kind == OutputKind::Plaintext {
+                    self.flash("⚠ plaintext copied to clipboard", Level::Warn);
+                } else {
+                    self.flash(format!("copied via {}", self.clipboard.name()), Level::Info);
+                }
+            }
+            Err(e) => self.flash(format!("copy failed: {e}"), Level::Error),
+        }
+    }
+
+    pub fn clear_clipboard(&mut self) {
+        if self.clipboard_clear_at.take().is_some() {
+            let _ = clipboard::clear(&self.clipboard);
+        }
+    }
+
+    // --------------------------------------------------------------- picker
+
+    fn open_picker(&mut self, run_after: bool) {
+        self.reload_keys();
+        let pre: Vec<String> = self.recipients.iter().map(|r| r.spec.clone()).collect();
+        let picker = Picker::new(&self.keys, &pre);
+        if picker.keys.is_empty() {
+            self.flash(
+                "no encryption keys in keyring — import one via `!`",
+                Level::Error,
+            );
+            return;
+        }
+        self.overlay = Overlay::Picker { picker, run_after };
+    }
+
+    fn on_picker_key(&mut self, k: KeyEvent) {
+        let Overlay::Picker { picker, run_after } = &mut self.overlay else {
+            return;
+        };
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let result = match k.code {
+            KeyCode::Esc => PickerResult::Cancel,
+            KeyCode::Enter => picker.confirm(),
+            KeyCode::Up => {
+                picker.up();
+                PickerResult::Pending
+            }
+            KeyCode::Down => {
+                picker.down();
+                PickerResult::Pending
+            }
+            KeyCode::Char('p') if ctrl => {
+                picker.up();
+                PickerResult::Pending
+            }
+            KeyCode::Char('n') if ctrl => {
+                picker.down();
+                PickerResult::Pending
+            }
+            KeyCode::Char(' ') => {
+                picker.toggle();
+                PickerResult::Pending
+            }
+            KeyCode::Backspace => {
+                picker.backspace();
+                PickerResult::Pending
+            }
+            KeyCode::Char(c) if !ctrl => {
+                picker.type_char(c);
+                PickerResult::Pending
+            }
+            _ => PickerResult::Pending,
+        };
+        let run_after = *run_after;
+        match result {
+            PickerResult::Pending => {}
+            PickerResult::Cancel => self.overlay = Overlay::None,
+            PickerResult::Confirm(keys) => {
+                self.recipients = keys
+                    .into_iter()
+                    .map(|k| Recipient {
+                        spec: k.fpr,
+                        label: k.uid,
+                    })
+                    .collect();
+                self.overlay = Overlay::None;
+                if run_after {
+                    self.run();
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ passphrase
+
+    fn on_pass_key(&mut self, k: KeyEvent) {
+        let Overlay::Passphrase(m) = &mut self.overlay else {
+            return;
+        };
+        if m.pending {
+            return;
+        }
+        match k.code {
+            KeyCode::Esc => {
+                self.overlay = Overlay::None;
+                self.finish_failure(GpgError {
+                    failure: Failure::Cancelled,
+                    messages: Vec::new(),
+                });
+            }
+            KeyCode::Enter => {
+                let pass = std::mem::take(&mut m.input);
+                m.pending = true;
+                self.spawn_job(Stage::Loopback, Pinentry::Loopback(pass));
+            }
+            KeyCode::Backspace => {
+                m.input.pop();
+            }
+            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => m.input.push(c),
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------------ run
+
+    pub fn run(&mut self) {
+        if self.anim.is_busy() {
+            return;
+        }
+        if self.editor.is_empty() {
+            self.flash("INPUT is empty", Level::Warn);
+            return;
+        }
+        let kind = match self.mode {
+            Mode::Encrypt => {
+                if let Some(a) = detect::detect(&self.editor.text()).filter(|a| a.mode().is_none())
+                    && !self.mode_override
+                {
+                    self.flash(
+                        format!("{}: not supported — use ! for gpg", a.describe()),
+                        Level::Warn,
+                    );
+                    return;
+                }
+                if self.recipients.is_empty() {
+                    self.open_picker(true);
+                    return;
+                }
+                Kind::Encrypt
+            }
+            Mode::Decrypt => Kind::Decrypt,
+        };
+        self.source = SecretChars::from_text(&self.editor.text());
+        self.output = Output::empty();
+        self.output_scroll = 0;
+        self.waiting_pinentry = false;
+        self.job_kind = Some(kind);
+        self.anim.start(kind);
+        self.spawn_job(Stage::Probe, Pinentry::Error);
+    }
+
+    fn self_key(&self) -> Option<String> {
+        let lu = self.cfg.gpg.local_user.trim();
+        if !lu.is_empty() {
+            return Some(
+                gpg::keys::resolve(&self.keys, lu).map_or(lu.to_string(), |k| k.fpr.clone()),
+            );
+        }
+        self.keys
+            .iter()
+            .find(|k| k.has_secret && k.usable())
+            .map(|k| k.fpr.clone())
+    }
+
+    fn job(&self) -> Option<Job> {
+        let kind = self.job_kind?;
+        let mut recipients: Vec<String> = self.recipients.iter().map(|r| r.spec.clone()).collect();
+        if self.cfg.gpg.encrypt_to_self
+            && let Some(me) = self.self_key()
+            && !recipients.contains(&me)
+        {
+            recipients.push(me);
+        }
+        Some(Job {
+            kind,
+            input: Zeroizing::new(self.editor.text().as_bytes().to_vec()),
+            recipients,
+            sign: self.sign,
+            local_user: self.cfg.gpg.local_user.clone(),
+        })
+    }
+
+    fn spawn_job(&mut self, stage: Stage, pin: Pinentry) {
+        let Some(job) = self.job() else { return };
+        let gpg = self.gpg.clone();
+        let tx = self.tx.clone();
+        let run = self.anim.run;
+        thread::spawn(move || {
+            let result = job.execute(&gpg, &pin);
+            let _ = tx.send(WorkerMsg { run, stage, result });
+        });
+    }
+
+    /// Run the pending tty-pinentry job synchronously (terminal is suspended).
+    pub fn run_tty_job(&mut self) {
+        let Some(job) = self.job() else { return };
+        let result = job.execute(&self.gpg, &Pinentry::Agent { tty: tty_name() });
+        self.on_result(Stage::Agent, result);
+    }
+
+    fn on_result(&mut self, stage: Stage, result: JobResult) {
+        let err = match result {
+            JobResult::Encrypted(Ok(e)) => {
+                self.output.text = SecretChars::from_text(&e.armored);
+                self.output.kind = OutputKind::Ciphertext;
+                self.output.messages = e.messages;
+                return self.finish_success();
+            }
+            JobResult::Decrypted(Ok(d)) => {
+                self.output.text = SecretChars::from_text(&d.plaintext);
+                self.output.kind = OutputKind::Plaintext;
+                self.output.sig = d.sig;
+                self.output.messages = d.messages;
+                return self.finish_success();
+            }
+            JobResult::Encrypted(Err(e)) | JobResult::Decrypted(Err(e)) => e,
+        };
+        match (&err.failure, stage) {
+            (Failure::NeedPassphrase, Stage::Probe) => match self.cfg.gpg.pinentry {
+                PinentryMode::Loopback => {
+                    self.overlay = Overlay::Passphrase(PassModal {
+                        input: Zeroizing::new(String::new()),
+                        error: None,
+                        attempt: 1,
+                        pending: false,
+                    });
+                }
+                PinentryMode::Agent if gui_session() => {
+                    self.waiting_pinentry = true;
+                    self.spawn_job(Stage::Agent, Pinentry::Agent { tty: None });
+                }
+                PinentryMode::Agent => self.suspend = Some(Suspend::GpgTty),
+            },
+            (Failure::BadPassphrase, Stage::Loopback) => {
+                let attempt = match &self.overlay {
+                    Overlay::Passphrase(m) => m.attempt,
+                    _ => 1,
+                };
+                if attempt < MAX_PASSPHRASE_TRIES {
+                    self.overlay = Overlay::Passphrase(PassModal {
+                        input: Zeroizing::new(String::new()),
+                        error: Some(format!("bad passphrase ({attempt}/{MAX_PASSPHRASE_TRIES})")),
+                        attempt: attempt + 1,
+                        pending: false,
+                    });
+                } else {
+                    self.overlay = Overlay::None;
+                    self.finish_failure(err);
+                }
+            }
+            _ => {
+                if matches!(self.overlay, Overlay::Passphrase(_)) {
+                    self.overlay = Overlay::None;
+                }
+                self.finish_failure(err);
+            }
+        }
+    }
+
+    fn finish_success(&mut self) {
+        if matches!(self.overlay, Overlay::Passphrase(_)) {
+            self.overlay = Overlay::None;
+        }
+        self.waiting_pinentry = false;
+        self.anim.succeed(self.output.text.len());
+        self.after_anim_change();
+    }
+
+    fn finish_failure(&mut self, err: GpgError) {
+        self.waiting_pinentry = false;
+        self.output = Output::empty();
+        self.output.failure = Some(err.failure);
+        self.output.messages = err.messages;
+        self.anim.fail();
+        self.after_anim_change();
+    }
+
+    pub fn shutdown(&mut self) {
+        self.clear_clipboard();
+        self.editor.clear();
+        self.source.clear();
+        self.output = Output::empty();
+        if let Overlay::Passphrase(m) = &mut self.overlay {
+            m.input.zeroize();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::crossterm::event::KeyEventState;
+
+    fn key(code: KeyCode) -> Event {
+        Event::Key(KeyEvent {
+            code,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        })
+    }
+
+    fn ctrl(c: char) -> Event {
+        Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+    }
+
+    fn app() -> App {
+        let mut cfg = Config::default();
+        cfg.gpg.binary = "/nonexistent/gpg".into();
+        let gpg = Gpg::new(&cfg.gpg.binary);
+        let mut a = App::new(cfg, gpg);
+        a.flash = None;
+        a
+    }
+
+    fn type_str(a: &mut App, s: &str) {
+        for c in s.chars() {
+            a.handle_event(key(KeyCode::Char(c)));
+        }
+    }
+
+    #[test]
+    fn typing_q_in_insert_mode_does_not_quit() {
+        let mut a = app();
+        type_str(&mut a, "quit?");
+        assert!(!a.should_quit);
+        assert_eq!(&*a.editor.text(), "quit?");
+        a.handle_event(key(KeyCode::Esc));
+        assert_eq!(a.input_mode, InputMode::Normal);
+        a.handle_event(key(KeyCode::Char('q')));
+        assert!(a.should_quit);
+    }
+
+    #[test]
+    fn paste_of_pgp_block_switches_to_decrypt() {
+        let mut a = app();
+        assert_eq!(a.mode, Mode::Encrypt);
+        a.handle_event(Event::Paste(
+            "-----BEGIN PGP MESSAGE-----\n\nabc\n-----END PGP MESSAGE-----\n".into(),
+        ));
+        assert_eq!(a.mode, Mode::Decrypt);
+    }
+
+    #[test]
+    fn manual_override_sticks_until_cleared() {
+        let mut a = app();
+        type_str(&mut a, "hi");
+        a.handle_event(key(KeyCode::Esc));
+        a.handle_event(key(KeyCode::Tab));
+        assert_eq!(a.mode, Mode::Decrypt);
+        a.handle_event(key(KeyCode::Char('i')));
+        type_str(&mut a, " there");
+        assert_eq!(a.mode, Mode::Decrypt);
+        a.handle_event(ctrl('k'));
+        assert!(a.editor.is_empty());
+        assert_eq!(a.mode, Mode::Encrypt);
+        assert!(!a.mode_override);
+    }
+
+    #[test]
+    fn auto_mode_off_keeps_encrypt() {
+        let mut a = app();
+        a.cfg.ui.auto_mode = false;
+        a.handle_event(Event::Paste("-----BEGIN PGP MESSAGE-----\n".into()));
+        assert_eq!(a.mode, Mode::Encrypt);
+    }
+
+    #[test]
+    fn encrypt_without_recipients_wants_picker() {
+        let mut a = app();
+        type_str(&mut a, "secret");
+        a.handle_event(ctrl('s'));
+        // keyring is unavailable (no gpg) → flash error instead of running
+        assert!(!a.anim.is_busy());
+        assert!(a.flash.is_some());
+    }
+}

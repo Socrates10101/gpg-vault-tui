@@ -1,0 +1,22 @@
+# Copy to ~/.config/gpg-vault-tui/config.toml (or $XDG_CONFIG_HOME/gpg-vault-tui/config.toml).
+# Every key is optional; these are the defaults.
+
+[ui]
+animation    = "full"     # full | none
+speed        = 1.0        # animation speed multiplier (0.1–10)
+accent       = "#6d4aff"
+mono         = false      # no colors at all
+glyphs       = "kana"     # kana | ascii
+auto_mode    = true       # switch to DECRYPT when a PGP block is pasted
+tick_rate_ms = 50
+
+[gpg]
+binary            = "gpg"
+sign              = false   # sign when encrypting
+local_user        = ""      # signing key; empty = gpg's default key
+default_recipient = ""      # empty = pick with `k` (or on first run)
+encrypt_to_self   = false   # also encrypt to your own key so you can read it back
+pinentry          = "agent" # agent | loopback (in-app passphrase prompt)
+
+[clipboard]
+clear_after_sec = 30        # wipe the clipboard N seconds after copying PLAINTEXT; 0 = never
